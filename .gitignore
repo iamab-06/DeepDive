@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Browser profiles, cookies, and session state
+browser_profile/
+**/browser_profile/
+*cookies*.json
+*storage_state*.json
+
+# Node / Frontend / Extension
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Temporary screenshots & eval artifacts
+*.png
+!docs/**/*.png
+scratch/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

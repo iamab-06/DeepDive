@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DEEPDIVE AI</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="dot" id="backend-dot"></span>
+        <div>
+          <h1>DEEPDIVE</h1>
+          <p class="subtitle" id="backend-status">Checking backend...</p>
+        </div>
+      </div>
+      <span class="badge" id="task-status">idle</span>
+    </header>
+
+    <main class="main">
+      <form id="task-form" class="card">
+        <label for="objective">Objective</label>
+        <textarea
+          id="objective"
+          rows="3"
+          placeholder="e.g., Open Google Flights and find the cheapest flights from Bangalore to Jammu on 1 January 2027"
+          required
+        ></textarea>
+        <div class="actions">
+          <button type="submit" id="start-btn" class="btn primary">Start Task</button>
+          <button type="button" id="stop-btn" class="btn danger" disabled>Stop</button>
+        </div>
+      </form>
+
+      <!-- Human-in-the-loop Approval Card -->
+      <section id="approval-card" class="card approval hidden">
+        <h2>Approval Required</h2>
+        <p id="approval-reason" class="muted"></p>
+        <pre id="approval-action" class="code"></pre>
+        <div class="actions">
+          <button type="button" id="approve-btn" class="btn primary">Approve</button>
+          <button type="button" id="reject-btn" class="btn danger">Reject</button>
+        </div>
+      </section>
+
+      <!-- Human-in-the-loop User Handoff Card (Login / CAPTCHA / Clarification) -->
+      <section id="user-card" class="card approval hidden">
+        <h2>User Action Needed</h2>
+        <p id="user-question" class="muted"></p>
+        <input id="user-reply" type="text" placeholder="Optional note (or leave blank after signing in)" style="width:100%; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:6px 8px; margin-bottom:6px; font:inherit;" />
+        <div class="actions">
+          <button type="button" id="resume-btn" class="btn primary">Resume Task</button>
+        </div>
+      </section>
+
+      <!-- Final Result -->
+      <section id="result-card" class="card result hidden">
+        <h2>Result</h2>
+        <p id="result-text"></p>
+      </section>
+
+      <!-- Open Tabs & Ownership -->
+      <section class="card">
+        <div class="timeline-header">
+          <h2>Browser Tabs</h2>
+          <span id="tabs-mode" class="subtitle">disconnected</span>
+        </div>
+        <ul id="tabs-list" class="timeline"></ul>
+      </section>
+
+      <!-- Live Execution Timeline -->
+      <section class="card timeline-card">
+        <div class="timeline-header">
+          <h2>Execution Timeline</h2>
+          <button type="button" id="clear-btn" class="link-btn">Clear</button>
+        </div>
+        <ul id="timeline" class="timeline"></ul>
+      </section>
+    </main>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

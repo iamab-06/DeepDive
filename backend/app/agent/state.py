@@ -1,0 +1,98 @@
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+from pydantic import BaseModel, Field
+
+
+class TaskStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
+    AWAITING_USER = "awaiting_user"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class StepTimings(BaseModel):
+    observe_ms: float = 0.0
+    overlay_ms: float = 0.0
+    screenshot_ms: float = 0.0
+    decide_ms: float = 0.0
+    execute_ms: float = 0.0
+    verify_ms: float = 0.0
+
+
+class StepRecord(BaseModel):
+    step_number: int
+    url_before: str = ""
+    url_after: str = ""
+    thought: str = ""
+    action: dict[str, Any] = Field(default_factory=dict)
+    permission_category: str = ""
+    permission_status: str = ""
+    permission_rule: str = ""
+    permission_reason: str = ""
+    execution_success: bool | None = None
+    execution_detail: str = ""
+    error: str | None = None
+    transition_occurred: bool | None = None
+    verified: bool | None = None
+    verification_note: str = ""
+    objective_check_note: str = ""
+    timings: StepTimings = Field(default_factory=StepTimings)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class PendingApproval(BaseModel):
+    token_id: str
+    action: dict[str, Any]
+    reason: str
+    rule_id: str
+    payload_hash: str
+    page_url: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class TaskMetrics(BaseModel):
+    total_steps: int = 0
+    total_model_calls: int = 0
+    total_browser_actions: int = 0
+    total_retries: int = 0
+    total_observe_ms: float = 0.0
+    total_overlay_ms: float = 0.0
+    total_screenshot_ms: float = 0.0
+    total_screenshots: int = 0
+    reused_observations: int = 0
+    total_decide_ms: float = 0.0
+    total_execute_ms: float = 0.0
+    total_duration_ms: float = 0.0
+    total_tokens: int = 0
+
+
+class TaskState(BaseModel):
+    task_id: str
+    objective: str
+    objective_spec: dict[str, Any] | None = None
+    tab_strategy: str = "reuse_active"
+    assigned_tab_id: str | None = None
+    parent_task_id: str | None = None
+    context_summary: str | None = None
+    status: TaskStatus = TaskStatus.PENDING
+    current_url: str = ""
+    history: list[StepRecord] = Field(default_factory=list)
+    metrics: TaskMetrics = Field(default_factory=TaskMetrics)
+    pending_approval: PendingApproval | None = None
+    pending_user_question: str | None = None
+    final_answer: str | None = None
+    extracted_items: list[dict[str, Any]] = Field(default_factory=list)
+    error: str | None = None
+    max_steps: int = Field(default=15, ge=1, le=100)
+    max_consecutive_failures: int = Field(default=3, ge=1, le=10)
+    consecutive_failures: int = 0
+    recent_action_signatures: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def touch(self) -> None:
+        self.updated_at = datetime.now(timezone.utc)
