@@ -6,10 +6,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.agent.loop import AgentLoop
-from app.agent.manager import TaskManager
+from app.agent.manager import TaskManager, _select_reusable_extension_tab
 from app.agent.provider import AgentDecision
 from app.agent.state import TaskState, TaskStatus
 from app.browser import ExtensionBridge, ExtensionBrowserAdapter
+from app.browser.tab_manager import ManagedTabInfo
 from app.browser.actions import (
     AdjustSliderAction,
     BoundingBox,
@@ -50,6 +51,17 @@ class _MockExtensionWS:
         params = cmd["params"]
         req_id = cmd["request_id"]
         self.commands.append((method, params))
+
+        if method == "get_tabs":
+            await self.bridge.handle_message(
+                {
+                    "type": "response",
+                    "request_id": req_id,
+                    "ok": True,
+                    "result": {"tabs": list(self.tabs.values())},
+                }
+            )
+            return
 
         if method == "create_tab":
             self.next_tab_id += 1
@@ -310,5 +322,242 @@ async def test_task_manager_extension_mode_concurrent_isolation_and_approval():
         assert t_app.task_id in ws.released_tasks
         assert t_can.task_id in ws.released_tasks
         assert pw_launched is False
+    finally:
+        await tm.shutdown()
+
+
+def test_select_reusable_extension_tab_matching_rules():
+    tabs = [
+        ManagedTabInfo(
+            tab_id="ext_1",
+            index=0,
+            url="https://example.com/other",
+            title="Other",
+            owner="user",
+            active=True,
+            assigned_task_id=None,
+        ),
+        ManagedTabInfo(
+            tab_id="ext_2",
+            index=1,
+            url="https://contexto.me/en/unlimited",
+            title="Contexto Busy",
+            owner="user",
+            active=False,
+            assigned_task_id="busy-task",
+        ),
+        ManagedTabInfo(
+            tab_id="ext_3",
+            index=2,
+            url="https://contexto.me/en/unlimited/",
+            title="Contexto Idle",
+            owner="user",
+            active=False,
+            assigned_task_id=None,
+        ),
+        ManagedTabInfo(
+            tab_id="ext_4",
+            index=3,
+            url="https://docs.python.org/3/library/asyncio.html",
+            title="Asyncio Docs",
+            owner="user",
+            active=False,
+            assigned_task_id=None,
+        ),
+    ]
+
+    # Exact URL match (trailing-slash normalized), skipping busy tab ext_2.
+    picked = _select_reusable_extension_tab(
+        tabs,
+        objective="Use the EXISTING browser tab open at https://contexto.me/en/unlimited. Do not create a new tab.",
+        start_url=None,
+        resolved_strategy="reuse_existing",
+    )
+    assert picked is not None
+    assert picked.tab_id == "ext_3"
+
+    # Same-host path prefix / host fallback when exact URL doesn't match.
+    picked_host = _select_reusable_extension_tab(
+        tabs,
+        objective="Check https://docs.python.org/3/",
+        start_url=None,
+        resolved_strategy="reuse_existing",
+    )
+    assert picked_host is not None
+    assert picked_host.tab_id == "ext_4"
+
+    # reuse_existing with no URL match returns None so caller falls back to create_tab.
+    assert (
+        _select_reusable_extension_tab(
+            tabs,
+            objective="Use existing tab for https://wikipedia.org",
+            start_url=None,
+            resolved_strategy="reuse_existing",
+        )
+        is None
+    )
+
+    # reuse_active with no URL match falls back to the active idle tab.
+    picked_active = _select_reusable_extension_tab(
+        tabs,
+        objective="Summarize this page",
+        start_url=None,
+        resolved_strategy="reuse_active",
+    )
+    assert picked_active is not None
+    assert picked_active.tab_id == "ext_1"
+
+    # Existing-tab keyword match (no explicit URL in objective, e.g. WhatsApp GIF task).
+    wa_tabs = [
+        ManagedTabInfo(
+            tab_id="ext_gmail",
+            index=0,
+            url="https://mail.google.com/mail/u/0/#inbox",
+            title="Inbox - Gmail",
+            owner="user",
+            active=True,
+            assigned_task_id=None,
+        ),
+        ManagedTabInfo(
+            tab_id="ext_wa_busy",
+            index=1,
+            url="https://web.whatsapp.com/",
+            title="(1) WhatsApp",
+            owner="user",
+            active=False,
+            assigned_task_id="other-task",
+        ),
+        ManagedTabInfo(
+            tab_id="ext_wa_idle",
+            index=2,
+            url="https://web.whatsapp.com/",
+            title="(186) WhatsApp",
+            owner="user",
+            active=False,
+            assigned_task_id=None,
+        ),
+    ]
+    picked_wa = _select_reusable_extension_tab(
+        wa_tabs,
+        objective='Open WhatsApp in my existing browser tab. Search for "Jiya", find a funny GIF.',
+        start_url=None,
+        resolved_strategy="reuse_existing",
+    )
+    assert picked_wa is not None
+    assert picked_wa.tab_id == "ext_wa_idle"
+
+
+async def test_extension_mode_reuses_existing_idle_matching_tab_without_create_tab():
+    bridge = ExtensionBridge(pairing_token="r" * 32)
+    ws = _MockExtensionWS(bridge)
+    ws.tabs["ext_ctx_1"] = {
+        "tab_id": "ext_ctx_1",
+        "index": 0,
+        "url": "https://contexto.me/en/unlimited",
+        "title": "Contexto",
+        "owner": "user",
+        "active": False,
+        "state": "idle",
+        "assigned_task_id": None,
+    }
+    await bridge.attach(ws)  # type: ignore[arg-type]
+
+    class _DoneDecider:
+        async def decide(self, *, state: TaskState, observation: PageObservation, feedback=None) -> AgentDecision:
+            return AgentDecision(thought="Done", action=DoneAction(final_answer="REUSED"))
+
+    tm = TaskManager(
+        browser_mode="extension",
+        extension_bridge_getter=lambda: bridge,
+        decider_factory=_DoneDecider,
+        policy_factory=lambda: PermissionPolicy(),
+    )
+    try:
+        objective = (
+            "Use the EXISTING browser tab open at https://contexto.me/en/unlimited. "
+            "Do not create a new tab. Click the Contexto guess input field, enter water, "
+            "and execute a separate press_key('Enter') action."
+        )
+        state = await tm.create_and_start_task(objective=objective)
+        assert await _wait_for_status(state, {TaskStatus.COMPLETED, TaskStatus.FAILED}) == TaskStatus.COMPLETED
+        assert state.assigned_tab_id == "ext_ctx_1"
+        assert state.final_answer == "REUSED"
+        assert [m for m, _ in ws.commands if m == "create_tab"] == []
+        assert ws.tabs["ext_ctx_1"]["owner"] == "user"
+    finally:
+        await tm.shutdown()
+
+
+async def test_extension_mode_does_not_hijack_busy_matching_tab():
+    bridge = ExtensionBridge(pairing_token="b" * 32)
+    ws = _MockExtensionWS(bridge)
+    ws.tabs["ext_ctx_busy"] = {
+        "tab_id": "ext_ctx_busy",
+        "index": 0,
+        "url": "https://contexto.me/en/unlimited",
+        "title": "Contexto Busy",
+        "owner": "user",
+        "active": True,
+        "state": "active",
+        "assigned_task_id": "other-task-123",
+    }
+    await bridge.attach(ws)  # type: ignore[arg-type]
+
+    class _DoneDecider:
+        async def decide(self, *, state: TaskState, observation: PageObservation, feedback=None) -> AgentDecision:
+            return AgentDecision(thought="Done", action=DoneAction(final_answer="ISOLATED"))
+
+    tm = TaskManager(
+        browser_mode="extension",
+        extension_bridge_getter=lambda: bridge,
+        decider_factory=_DoneDecider,
+        policy_factory=lambda: PermissionPolicy(),
+    )
+    try:
+        objective = (
+            "Use the EXISTING browser tab open at https://contexto.me/en/unlimited. "
+            "Do not create a new tab."
+        )
+        state = await tm.create_and_start_task(objective=objective)
+        assert await _wait_for_status(state, {TaskStatus.COMPLETED, TaskStatus.FAILED}) == TaskStatus.COMPLETED
+        assert state.assigned_tab_id != "ext_ctx_busy"
+        assert len([m for m, _ in ws.commands if m == "create_tab"]) == 1
+        assert ws.tabs["ext_ctx_busy"]["assigned_task_id"] == "other-task-123"
+    finally:
+        await tm.shutdown()
+
+
+async def test_extension_mode_new_tab_strategy_ignores_existing_matching_tab():
+    bridge = ExtensionBridge(pairing_token="n" * 32)
+    ws = _MockExtensionWS(bridge)
+    ws.tabs["ext_ctx_idle"] = {
+        "tab_id": "ext_ctx_idle",
+        "index": 0,
+        "url": "https://contexto.me/en/unlimited",
+        "title": "Contexto",
+        "owner": "user",
+        "active": True,
+        "state": "idle",
+        "assigned_task_id": None,
+    }
+    await bridge.attach(ws)  # type: ignore[arg-type]
+
+    class _DoneDecider:
+        async def decide(self, *, state: TaskState, observation: PageObservation, feedback=None) -> AgentDecision:
+            return AgentDecision(thought="Done", action=DoneAction(final_answer="NEW_TAB"))
+
+    tm = TaskManager(
+        browser_mode="extension",
+        extension_bridge_getter=lambda: bridge,
+        decider_factory=_DoneDecider,
+        policy_factory=lambda: PermissionPolicy(),
+    )
+    try:
+        state = await tm.create_and_start_task(
+            objective="Open https://contexto.me/en/unlimited in a new tab and report the title."
+        )
+        assert await _wait_for_status(state, {TaskStatus.COMPLETED, TaskStatus.FAILED}) == TaskStatus.COMPLETED
+        assert state.assigned_tab_id != "ext_ctx_idle"
+        assert len([m for m, _ in ws.commands if m == "create_tab"]) == 1
     finally:
         await tm.shutdown()

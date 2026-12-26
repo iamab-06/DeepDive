@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import sys
 import threading
 import uuid
@@ -8,6 +9,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from app.agent.loop import AgentLoop
 from app.agent.provider import ActionDecider, create_action_decider
@@ -57,6 +59,128 @@ class _ManagedTask:
     audit_archived: bool = False
     persisted_audit_count: int = 0
     last_approval_id: str | None = None
+
+
+_URL_IN_OBJECTIVE_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def _normalize_url_for_match(url: str) -> str:
+    return (url or "").strip().rstrip("/").lower()
+
+
+def _extract_target_url(objective: str, start_url: str | None) -> str | None:
+    if start_url and start_url.strip():
+        return start_url.strip()
+    match = _URL_IN_OBJECTIVE_RE.search(objective or "")
+    if not match:
+        return None
+    return match.group(0).rstrip(".,;:!?)")
+
+
+_TAB_MATCH_STOPWORDS = frozenset({
+    "open", "using", "existing", "browser", "current", "active", "same", "this",
+    "that", "with", "from", "into", "find", "search", "send", "make", "tell",
+    "read", "show", "give", "what", "when", "where", "which", "please", "then",
+    "after", "before", "approval", "message", "email", "mail", "contact", "chat",
+    "conversation", "page", "site", "website", "window", "tabs", "create", "close",
+    "navigate", "click", "type", "check", "verify", "random", "funny", "about",
+})
+
+
+def _extract_site_keywords(objective: str) -> list[str]:
+    tokens = re.findall(r"[a-zA-Z0-9]{4,}", (objective or "").lower())
+    seen: list[str] = []
+    for tok in tokens:
+        if tok in _TAB_MATCH_STOPWORDS:
+            continue
+        if tok not in seen:
+            seen.append(tok)
+    return seen
+
+
+def _select_reusable_extension_tab(
+    tabs: list[Any],
+    *,
+    objective: str,
+    start_url: str | None,
+    resolved_strategy: TabStrategy,
+) -> Any | None:
+    """Pick an idle tab to reuse in extension mode without hijacking busy tasks.
+
+    - Never selects a tab whose `assigned_task_id` is already set.
+    - Prefers exact URL match, then same-host path prefix, then same host.
+    - When no explicit URL is present, matches an idle tab whose hostname or title
+      contains an app/site keyword mentioned in the objective (e.g. "WhatsApp", "Gmail").
+    - Falls back to the active idle tab only for `reuse_active`.
+    """
+    idle_tabs = [t for t in tabs if getattr(t, "assigned_task_id", None) is None]
+    if not idle_tabs:
+        return None
+
+    target_url = _extract_target_url(objective, start_url)
+    if target_url:
+        norm_target = _normalize_url_for_match(target_url)
+        parsed_target = urlparse(target_url)
+        target_host = (parsed_target.hostname or "").lower()
+        target_path = (parsed_target.path or "/").rstrip("/").lower()
+
+        exact = next(
+            (t for t in idle_tabs if _normalize_url_for_match(getattr(t, "url", "")) == norm_target),
+            None,
+        )
+        if exact is not None:
+            return exact
+
+        if target_host:
+            same_prefix = next(
+                (
+                    t
+                    for t in idle_tabs
+                    if (urlparse(getattr(t, "url", "")).hostname or "").lower() == target_host
+                    and (urlparse(getattr(t, "url", "")).path or "/").rstrip("/").lower().startswith(target_path)
+                ),
+                None,
+            )
+            if same_prefix is not None:
+                return same_prefix
+
+            same_host = next(
+                (
+                    t
+                    for t in idle_tabs
+                    if (urlparse(getattr(t, "url", "")).hostname or "").lower() == target_host
+                ),
+                None,
+            )
+            if same_host is not None:
+                return same_host
+
+    # No explicit URL match: match idle tab by hostname/title keyword from the objective.
+    keywords = _extract_site_keywords(objective)
+    if keywords:
+        best_tab = None
+        best_score = 0
+        for t in idle_tabs:
+            host = (urlparse(getattr(t, "url", "")).hostname or "").lower()
+            title = (getattr(t, "title", "") or "").lower()
+            score = 0
+            for kw in keywords:
+                if kw in host:
+                    score += 3
+                elif kw in title:
+                    score += 2
+            if score > best_score:
+                best_score = score
+                best_tab = t
+        if best_tab is not None and best_score >= 2:
+            return best_tab
+
+    if resolved_strategy == "reuse_active":
+        active_idle = next((t for t in idle_tabs if getattr(t, "active", False)), None)
+        if active_idle is not None:
+            return active_idle
+
+    return None
 
 
 def _default_session_factory() -> BrowserSession:
@@ -593,7 +717,21 @@ class TaskManager:
                             })
                             return
                         safe_start_url = start_url
-                    tab = await adapter.create_tab(safe_start_url, task_id=task_id, focus=False)
+                    tab = None
+                    if resolved_strategy in {"reuse_active", "reuse_existing"}:
+                        try:
+                            existing_tabs = await adapter.get_tabs()
+                            tab = _select_reusable_extension_tab(
+                                existing_tabs,
+                                objective=state.objective,
+                                start_url=safe_start_url,
+                                resolved_strategy=resolved_strategy,
+                            )
+                        except Exception as exc:
+                            logger.warning("Extension get_tabs failed during tab reuse check: %s", exc)
+                            tab = None
+                    if tab is None:
+                        tab = await adapter.create_tab(safe_start_url, task_id=task_id, focus=False)
                     assigned_tab_id = tab.tab_id
                     state.assigned_tab_id = assigned_tab_id
                     state.current_url = tab.url

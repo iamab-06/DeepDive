@@ -295,3 +295,52 @@ def test_category_c_password_keys_and_selector_injection_blocked():
     f12 = engine.evaluate(PressKeyAction(key="F12"))
     assert f12.status == PermissionDecisionStatus.BLOCK
     assert f12.rule_id == "prohibited_key_combo"
+
+
+def test_type_press_enter_requires_approval_on_message_compose_but_not_search():
+    engine = PermissionEngine()
+    obs = _make_observation(
+        "https://web.whatsapp.com/",
+        [
+            ObservedElement(
+                element_id="e1",
+                tag="div",
+                accessible_name="Search or start a new chat",
+                placeholder="Search or start a new chat",
+                bbox=BoundingBox(x=10, y=10, width=250, height=36),
+            ),
+            ObservedElement(
+                element_id="e2",
+                tag="div",
+                accessible_name="Type a message",
+                placeholder="Type a message",
+                bbox=BoundingBox(x=320, y=700, width=600, height=40),
+            ),
+            ObservedElement(
+                element_id="e3",
+                tag="button",
+                accessible_name="Send",
+                text="",
+                bbox=BoundingBox(x=950, y=700, width=40, height=40),
+            ),
+        ],
+    )
+
+    # Search with Enter remains allowed (Category A).
+    search_res = engine.evaluate(TypeAction(element_id="e1", text="Vikas", press_enter=True), observation=obs)
+    assert search_res.status == PermissionDecisionStatus.ALLOW
+    assert search_res.rule_id == "type_allowed"
+
+    # Typing into message box WITHOUT Enter remains allowed (compose draft).
+    draft_res = engine.evaluate(TypeAction(element_id="e2", text="Hello", press_enter=False), observation=obs)
+    assert draft_res.status == PermissionDecisionStatus.ALLOW
+
+    # Typing into message box WITH press_enter=True MUST require Category B approval.
+    send_enter_res = engine.evaluate(TypeAction(element_id="e2", text="Hello", press_enter=True), observation=obs)
+    assert send_enter_res.status == PermissionDecisionStatus.REQUIRE_APPROVAL
+    assert send_enter_res.rule_id == "type_submit_sensitive"
+
+    # Clicking icon-only Send button with aria-label="Send" MUST require approval.
+    send_click_res = engine.evaluate(ClickAction(element_id="e3"), observation=obs)
+    assert send_click_res.status == PermissionDecisionStatus.REQUIRE_APPROVAL
+    assert send_click_res.rule_id == "click_sensitive_element"

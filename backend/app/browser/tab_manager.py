@@ -37,6 +37,21 @@ class TabRecord:
 def detect_tab_strategy(objective: str) -> TabStrategy:
     """Determine default tab strategy from user objective (validated by orchestrator)."""
     low = (objective or "").strip().lower()
+
+    # Check explicit "existing tab" requests first (before bare "new tab" substrings).
+    if any(
+        phrase in low
+        for phrase in (
+            "existing tab",
+            "existing browser tab",
+            "switch back to",
+            "go back to",
+            "already open",
+        )
+    ):
+        return "reuse_existing"
+
+    # Guard against negations like "Do not create a new tab" / "Don't open a new tab".
     if any(
         phrase in low
         for phrase in (
@@ -44,7 +59,14 @@ def detect_tab_strategy(objective: str) -> TabStrategy:
             "same tab",
             "do not open another tab",
             "don't open another tab",
+            "do not open a new tab",
+            "don't open a new tab",
             "without opening a new tab",
+            "without opening another tab",
+            "do not create a new tab",
+            "don't create a new tab",
+            "without creating a new tab",
+            "no new tab",
         )
     ):
         return "reuse_active"
@@ -79,9 +101,6 @@ def detect_tab_strategy(objective: str) -> TabStrategy:
 
     if any(phrase in low for phrase in ("current tab", "current page")):
         return "reuse_active"
-
-    if any(phrase in low for phrase in ("switch back to", "go back to", "existing tab")):
-        return "reuse_existing"
 
     return "reuse_active"
 

@@ -216,7 +216,7 @@ class PermissionEngine:
 
             if isinstance(action, ClickAction):
                 if el is not None:
-                    combined = " ".join(filter(None, [el.text, el.name, el.placeholder]))
+                    combined = " ".join(filter(None, [el.accessible_name, el.text, el.name, el.placeholder]))
                     if el.input_type.lower() == "submit":
                         return self._require_approval(
                             action,
@@ -252,14 +252,19 @@ class PermissionEngine:
                         "Password entry permitted by user policy.",
                     )
                 if action.press_enter and el is not None:
-                    combined = " ".join(filter(None, [el.text, el.name, el.placeholder]))
+                    combined = " ".join(filter(None, [el.accessible_name, el.text, el.name, el.placeholder]))
                     matched = _match_sensitive_keyword(combined, self.policy.sensitive_element_keywords)
+                    if matched is None and el.input_type.lower() != "search" and "search" not in combined.lower():
+                        matched = _match_sensitive_keyword(
+                            combined,
+                            ["type a message", "write a message", "send a message", "message input", "compose message"],
+                        )
                     if matched:
                         return self._require_approval(
                             action,
                             payload_hash,
                             "type_submit_sensitive",
-                            f"Submitting '{el.name or el.element_id}' via Enter requires approval.",
+                            f"Submitting '{el.accessible_name or el.name or el.placeholder or el.element_id}' via Enter requires approval.",
                             matched_keyword=matched,
                         )
                 return self._allow(action, payload_hash, "type_allowed", "Text entry permitted.")

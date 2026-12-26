@@ -289,7 +289,13 @@ class PageObservation(BaseModel):
             if el.selected_value and el.selected_value != label:
                 parts.append(f'selected="{el.selected_value[:40]}"')
             elif el.value and el.value != label:
-                parts.append(f'value="{el.value[:40]}"')
+                parts.append(f'value="{el.value[:200]}"')
+            elif (
+                (el.tag == "input" and el.input_type in {"", "text", "email", "search", "url", "tel", "number"})
+                or el.tag == "textarea"
+                or el.role == "textbox"
+            ):
+                parts.append('value="" [empty]')
             if el.range_info is not None:
                 ri = el.range_info
                 r_bits = []

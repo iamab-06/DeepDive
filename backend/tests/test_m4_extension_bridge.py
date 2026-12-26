@@ -261,6 +261,52 @@ async def test_extension_adapter_rpc_roundtrip_and_disconnect_handling():
         await adapter.get_tabs()
 
 
+def test_extension_visual_regions_validate_with_page_observation():
+    obs = PageObservation.model_validate(
+        {
+            "observation_id": "obs_vr_1",
+            "url": "https://web.whatsapp.com/",
+            "title": "WhatsApp",
+            "active_tab_index": 0,
+            "tabs": [],
+            "elements": [],
+            "visual_regions": [
+                {
+                    "region_id": "v1",
+                    "kind": "svg",
+                    "tag": "svg",
+                    "label": "svg",
+                    "bbox": {"x": 10, "y": 20, "width": 120, "height": 120},
+                },
+                {
+                    "region_id": "v2",
+                    "kind": "canvas",
+                    "tag": "canvas",
+                    "label": "Chart",
+                    "bbox": {"x": 200, "y": 50, "width": 300, "height": 200},
+                },
+                {
+                    "region_id": "v3",
+                    "kind": "custom",
+                    "tag": "cg-board",
+                    "label": "Chess board",
+                    "bbox": {"x": 400, "y": 100, "width": 480, "height": 480},
+                },
+            ],
+            "observation_latency_ms": 2.0,
+        }
+    )
+    assert len(obs.visual_regions) == 3
+    assert [(r.region_id, r.kind, r.tag) for r in obs.visual_regions] == [
+        ("v1", "svg", "svg"),
+        ("v2", "canvas", "canvas"),
+        ("v3", "custom", "cg-board"),
+    ]
+    prompt_text = obs.to_compact_prompt_text()
+    assert "[v1] <svg kind=svg>" in prompt_text
+    assert "[v3] <cg-board kind=custom>" in prompt_text
+
+
 async def test_playwright_browser_adapter_end_to_end(m4_url: str):
     session = BrowserSession(headless=True)
     await session.start()

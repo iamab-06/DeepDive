@@ -48,6 +48,12 @@ def tab_url():
 def test_tab_strategy_detection_and_followup():
     assert detect_tab_strategy("Search for the latest Python tutorials and keep the results open in this tab.") == "reuse_active"
     assert detect_tab_strategy("Find the official React documentation. Do not open another tab.") == "reuse_active"
+    assert detect_tab_strategy("Do not create a new tab. Search for Python.") == "reuse_active"
+    assert detect_tab_strategy("Don't open a new tab, stay here.") == "reuse_active"
+    assert detect_tab_strategy("Without creating a new tab, refresh the page.") == "reuse_active"
+    assert detect_tab_strategy(
+        "Use the EXISTING browser tab open at https://contexto.me/en/unlimited. Do not create a new tab."
+    ) == "reuse_existing"
     assert detect_tab_strategy("Open GitHub in a new tab without disturbing my current page.") == "new_tab"
     assert detect_tab_strategy("Compare laptop prices on Amazon and Flipkart. Use separate tabs.") == "multi_tab"
     assert detect_tab_strategy("Compare NVIDIA and AMD GPUs") == "multi_tab"

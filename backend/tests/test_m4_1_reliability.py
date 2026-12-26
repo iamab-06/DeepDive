@@ -301,3 +301,148 @@ async def test_extension_new_tab_rebinds_before_verify_prevents_duplicate_tabs()
     assert observed_tabs == ["ext_tab_portal", "ext_tab_new_1"]
     assert out.history[0].verified is True
 
+
+async def test_stall_warning_guides_alternative_interaction_and_preserves_3_repeat_limit():
+    obs_screenshots: list[bool] = []
+    feedbacks: list[str | None] = []
+
+    class _NoOpClickAdapter:
+        is_connected = True
+        mode = "mock"
+
+        async def observe(self, tab_id: str, *, include_screenshot: bool = False, annotate_screenshot: bool = True, max_elements: int = 80):
+            obs_screenshots.append(include_screenshot)
+            return PageObservation(
+                observation_id=f"obs_{len(obs_screenshots)}",
+                url="https://example.test/chat",
+                title="Chat",
+                active_tab_index=0,
+                tabs=[],
+                elements=[
+                    {
+                        "element_id": "e1",
+                        "tag": "div",
+                        "role": "gridcell",
+                        "text": "Alice",
+                        "bbox": {"x": 20, "y": 40, "width": 200, "height": 50},
+                    }
+                ],
+                element_count=1,
+                text_excerpt="Alice",
+                observation_latency_ms=1.0,
+            )
+
+        async def execute_action(
+            self,
+            tab_id: str,
+            action,
+            *,
+            current_observation=None,
+            expected_observation_id=None,
+            cancel_event=None,
+            task_id=None,
+        ):
+            return ActionExecutionResult(
+                action=action.action,
+                success=True,
+                latency_ms=1.0,
+                url_before="https://example.test/chat",
+                url_after="https://example.test/chat",
+                detail="Clicked e1",
+            )
+
+    class _RepeatDecider:
+        async def decide(self, *, state: TaskState, observation: PageObservation, feedback=None) -> AgentDecision:
+            feedbacks.append(feedback)
+            return AgentDecision(thought="Try clicking Alice", action=ClickAction(element_id="e1"))
+
+    loop = AgentLoop(
+        adapter=_NoOpClickAdapter(),  # type: ignore[arg-type]
+        permissions=PermissionEngine(policy=PermissionPolicy()),
+        decider=_RepeatDecider(),
+    )
+    state = TaskState(task_id="stall_1", objective="Open Alice chat", assigned_tab_id="t1")
+    out = await loop.run(state)
+
+    # 3-repeat threshold remains intact.
+    assert out.status == TaskStatus.FAILED
+    assert out.error == "Loop detected: agent repeated the same action 3 times without progress."
+    assert len(feedbacks) == 3
+    assert feedbacks[0] is None
+    assert feedbacks[1] is None
+    stall_msg = feedbacks[2] or ""
+    assert "STALL WARNING" in stall_msg
+    assert "click_at" in stall_msg
+    assert "press_key('Enter')" in stall_msg
+    assert "request_screenshot_next=true" in stall_msg
+    # Stall warning requests a fresh screenshot observation on the next turn.
+    assert obs_screenshots[-1] is True
+
+
+async def test_stale_element_error_forces_fresh_screenshot_observation():
+    obs_screenshots: list[bool] = []
+    feedbacks: list[str | None] = []
+    calls = {"n": 0}
+
+    class _StalePickerAdapter:
+        is_connected = True
+        mode = "mock"
+
+        async def observe(self, tab_id: str, *, include_screenshot: bool = False, annotate_screenshot: bool = True, max_elements: int = 80):
+            obs_screenshots.append(include_screenshot)
+            return PageObservation(
+                observation_id=f"obs_{len(obs_screenshots)}",
+                url="https://web.whatsapp.com/",
+                title="WhatsApp",
+                active_tab_index=0,
+                tabs=[],
+                elements=[
+                    {
+                        "element_id": "e12",
+                        "tag": "button",
+                        "text": "Funny GIF",
+                        "bbox": {"x": 20, "y": 40, "width": 100, "height": 80},
+                    }
+                ],
+                element_count=1,
+                text_excerpt="GIF picker",
+                observation_latency_ms=1.0,
+            )
+
+        async def execute_action(self, tab_id: str, action, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ActionExecutionResult(
+                    action=action.action,
+                    success=False,
+                    latency_ms=1.0,
+                    url_before="https://web.whatsapp.com/",
+                    url_after="https://web.whatsapp.com/",
+                    error="Stale element_id 'e12' (not found in DOM). Re-observe the page.",
+                )
+            raise AssertionError("Should not execute another browser action after completing.")
+
+    class _RecoverDecider:
+        async def decide(self, *, state: TaskState, observation: PageObservation, feedback=None) -> AgentDecision:
+            feedbacks.append(feedback)
+            if len(feedbacks) == 2:
+                return AgentDecision(
+                    thought="Re-observed fresh GIF picker.",
+                    action=ClickAction(element_id="e12"),
+                )
+            return AgentDecision(thought="Click GIF", action=ClickAction(element_id="e12"))
+
+    loop = AgentLoop(
+        adapter=_StalePickerAdapter(),  # type: ignore[arg-type]
+        permissions=PermissionEngine(policy=PermissionPolicy()),
+        decider=_RecoverDecider(),
+    )
+    state = TaskState(task_id="stale_gif_1", objective="Pick a funny GIF", assigned_tab_id="t1")
+    with pytest.raises(AssertionError, match="Should not execute"):
+        await loop.run(state)
+
+    assert obs_screenshots[0] is False
+    assert obs_screenshots[1] is True
+    assert feedbacks[1] is not None and "STALE ELEMENT:" in feedbacks[1]
+    assert "re-rendered or closed" in feedbacks[1]
+
