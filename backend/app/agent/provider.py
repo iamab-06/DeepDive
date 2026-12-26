@@ -50,7 +50,8 @@ CRITICAL SECURITY RULES:
 - Use temporary element_id values (like "e1", "e2") from the observation whenever DOM elements are available.
 - For custom widgets, canvases, game boards, or SVG interfaces lacking DOM elements (listed under Visual Regions [v1], [v2] with bbox=(x,y,widthxheight)): set request_screenshot_next=true if no screenshot is attached yet, then use action_type="click_at" (with x, y, observation_id) or action_type="drag_between" (with start_x, start_y, end_x, end_y, observation_id) using viewport coordinates inside the visible Viewport. Never invent coordinates without observing the visual region/screenshot.
 - For autocomplete / combobox fields (cities, airports, addresses, dropdown search), set press_enter=false first so you can observe and click the matching suggestion from the dropdown.
-- Tab management: reuse the active tab by default (do NOT call new_tab unless the user explicitly requested a new tab or multi-tab comparison). Never close user-owned tabs.
+- Tab management: reuse the active tab by default (do NOT call new_tab unless the user explicitly requested a new tab or multi-tab comparison). If the current tab URL is already `about:blank`, use `navigate` on this tab instead of `new_tab`. Never close user-owned tabs.
+- After an approved `Send` / `Submit` action executes, NEVER click `Compose` or `Send` again to check status; observe for confirmation (`Sending...`, `Message sent`, or closed compose dialog) and return `done`.
 - For sliders and range filters (metadata shows range=[min..max now=... step=... orient=... handle=...]): use action_type="adjust_slider" with target_value for a single handle, or action_type="set_range" with min_value/max_value for a dual-handle range control. Respect min, max, and step. Never click blindly on a slider track. Verify the updated value before claiming a filter is applied.
 - For calendars and date pickers, match BOTH date="YYYY-MM-DD" (if present) AND in="Month YYYY". Never click a bare day number without verifying its month and year.
 - Distinguish three events: (1) clicking a date, (2) seeing it marked [selected] or reflected in the input value/URL, and (3) confirming it matches the user's exact requested date.
@@ -61,7 +62,7 @@ CRITICAL SECURITY RULES:
 - Only return action_type="done" when concrete requested data (e.g. specific prices, options, names, or results) is visibly present in the observation or your extracted items. Include those exact visible details and sources in final_answer. Never claim results exist if they are not visible.
 - If a page requires login/authentication: if the user explicitly provided credentials in the objective, fill them into the login form; otherwise immediately return action_type="ask_user" telling the user to sign in manually and click Resume.
 - If a CAPTCHA or clarification is needed, return action_type="ask_user".
-- If a sensitive irreversible action is required, return action_type="request_approval".
+- If a sensitive irreversible action is required, return action_type="request_approval". Once a request_approval has been approved by the user, do NOT call request_approval again for the same draft/action; either proceed with the approved action (without re-editing verified fields) or return action_type="done" if the objective only asked to prepare and wait for approval.
 """
 
 
@@ -223,18 +224,54 @@ class ActionDecider(Protocol):
     ) -> AgentDecision: ...
 
 
+def _format_action_summary(action: dict[str, Any]) -> str:
+    name = str(action.get("action") or "?")
+    parts: list[str] = []
+    if action.get("element_id"):
+        parts.append(str(action["element_id"]))
+    if action.get("url"):
+        parts.append(f'url="{str(action["url"])[:60]}"')
+    if "text" in action and action.get("text") is not None:
+        raw_text = str(action["text"])
+        if raw_text == "***":
+            parts.append('text="***"')
+        else:
+            parts.append(f'text="{raw_text[:40]}"')
+    if action.get("press_enter") is True:
+        parts.append("press_enter=True")
+    if action.get("key"):
+        parts.append(f'key="{action["key"]}"')
+    if "x" in action and "y" in action:
+        parts.append(f"({action['x']},{action['y']})")
+    if action.get("summary"):
+        parts.append(f'summary="{str(action["summary"])[:50]}"')
+    return f"{name}({', '.join(parts)})" if parts else name
+
+
 def _build_prompt_context(
     state: TaskState,
     observation: PageObservation,
     feedback: str | None = None,
 ) -> str:
-    recent = state.history[-6:]
+    recent = state.history[-8:]
     history_lines = []
     for step in recent:
-        status = "OK" if step.execution_success else ("BLOCKED" if step.permission_status == "block" else "ERR")
-        note = step.error or step.verification_note or step.execution_detail
+        if step.permission_status == "block":
+            status = "BLOCKED"
+        elif step.execution_success is True and step.verified is True:
+            status = "OK/VERIFIED"
+        elif step.execution_success is True and step.verified is False:
+            status = "OK/UNVERIFIED"
+        elif step.execution_success is True:
+            status = "OK"
+        elif step.permission_status == "require_approval":
+            status = "AWAIT_APPROVAL"
+        else:
+            status = "ERR"
+        note = step.error or step.delta_summary or step.verification_note or step.execution_detail
+        action_str = _format_action_summary(step.action)
         history_lines.append(
-            f"Step {step.step_number} [{status}] action={step.action.get('action')} url={step.url_after or step.url_before} -> {note[:140]}"
+            f"Step {step.step_number} [{status}] {action_str} -> {note[:160]}"
         )
     history_block = "\n".join(history_lines) if history_lines else "(no steps yet)"
 
@@ -251,6 +288,16 @@ def _build_prompt_context(
             c_lines = ", ".join(f"{c['name']}={c['value']}" for c in constraints)
             parts.append(f"REQUIRED CONSTRAINTS (DO NOT ALTER): {c_lines}")
     parts.append(f"\nRECENT HISTORY:\n{history_block}")
+    if state.executed_side_effects:
+        se_lines = [
+            f"- step {se.step_number}: {se.action_name}({se.target_label or 'target'}) [{se.status.value.upper()}]"
+            + (f" — {se.confirmation_evidence[:80]}" if se.confirmation_evidence else "")
+            for se in state.executed_side_effects[-5:]
+        ]
+        parts.append(
+            "\nEXECUTED SIDE EFFECTS (DO NOT RE-DISPATCH UNLESS EXPLICITLY REQUESTED):\n"
+            + "\n".join(se_lines)
+        )
     if state.extracted_items:
         items_block = "\n".join(f"- {item.get('summary', item)}" for item in state.extracted_items[-10:])
         parts.append(f"\nEXTRACTED SO FAR:\n{items_block}")

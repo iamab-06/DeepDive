@@ -70,8 +70,31 @@ class StepRecord(BaseModel):
     transition_occurred: bool | None = None
     verified: bool | None = None
     verification_note: str = ""
+    delta_summary: str = ""
+    failure_kind: str = ""
     objective_check_note: str = ""
     timings: StepTimings = Field(default_factory=StepTimings)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class SideEffectStatus(str, Enum):
+    PREPARED = "prepared"
+    DISPATCHED = "dispatched"
+    CONFIRMED = "confirmed"
+    UNCERTAIN = "uncertain"
+    FAILED = "failed"
+
+
+class SideEffectRecord(BaseModel):
+    """Durable at-most-once ledger entry for external side-effect actions."""
+
+    step_number: int
+    action_name: str
+    target_label: str = ""
+    page_url: str = ""
+    payload_hash: str
+    status: SideEffectStatus = SideEffectStatus.PREPARED
+    confirmation_evidence: str = ""
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -122,6 +145,7 @@ class TaskState(BaseModel):
     max_consecutive_failures: int = Field(default=3, ge=1, le=10)
     consecutive_failures: int = 0
     recent_action_signatures: list[str] = Field(default_factory=list)
+    executed_side_effects: list[SideEffectRecord] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

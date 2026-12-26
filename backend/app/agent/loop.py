@@ -1,20 +1,34 @@
 import asyncio
 import hashlib
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from app.agent.delta import compute_observation_delta
 from app.agent.objective import ObjectiveValidator, TaskObjective, extract_objective
 from app.agent.provider import ActionDecider
-from app.agent.state import PendingApproval, StepRecord, StepTimings, TaskState, TaskStatus
+from app.agent.recovery import FailureKind, diagnose_failure
+from app.agent.state import (
+    PendingApproval,
+    SideEffectRecord,
+    SideEffectStatus,
+    StepRecord,
+    StepTimings,
+    TaskState,
+    TaskStatus,
+)
 from app.browser import ActionExecutor, BrowserAdapter, BrowserSession, PageObserver, PlaywrightBrowserAdapter, TaskBrowserContext
 from app.browser.actions import (
     AskUserAction,
     BrowserAction,
+    ClickAction,
     DoneAction,
     ExtractAction,
     FailAction,
+    NavigateAction,
+    NewTabAction,
     PageObservation,
     RequestApprovalAction,
 )
@@ -74,11 +88,94 @@ def _form_state_map(obs: PageObservation) -> dict[tuple[str, str, str], tuple[st
     """Key form and slider values by semantic identity, NOT temporary data-deepdive-id."""
     state: dict[tuple[str, str, str], tuple[str, str, float | None]] = {}
     for e in obs.elements:
-        if e.tag in {"input", "textarea", "select"} or e.range_info is not None:
+        if e.tag in {"input", "textarea", "select"} or e.role == "textbox" or e.range_info is not None:
             key = (e.tag, e.name or e.placeholder, e.accessible_name)
             rval = e.range_info.current_value if e.range_info is not None else None
             state[key] = (e.value, e.selected_value, rval)
     return state
+
+
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+def _extract_email_draft_requirements(raw_objective: str) -> dict[str, str]:
+    """Extract explicit email compose requirements (to, subject, body) from an objective."""
+    obj = raw_objective or ""
+    if not any(k in obj.lower() for k in ("email", "mail", "compose", "gmail")):
+        return {}
+    reqs: dict[str, str] = {}
+    email_match = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", obj)
+    if email_match:
+        reqs["recipient"] = email_match.group(0).strip().rstrip(".,;:!?)")
+    subj_match = re.search(
+        r"\bsubject\s*:\s*(.+?)(?=\n+\s*(?:body|once|prepare|ask|do not)\b|\.\s+(?:body|once|prepare|ask|do not)\b|\s+body\s*:|$)",
+        obj,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if subj_match:
+        reqs["subject"] = subj_match.group(1).strip().rstrip(".,;")
+    body_match = re.search(
+        r"\bbody\s*:\s*(.+?)(?="
+        r"\n+\s*(?:(?:once|prepare|ask|verify|check|confirm|ensure|please|do not|don't|never|send\s+(?:it|the\s+email|once)|then\s+(?:ask|send|verify)|after\s+approval|mark\s+the\s+task)\b|requirements?\s*:)"
+        r"|\s+(?:once\s+the\s+(?:email|draft)|prepare\s+the\s+(?:email|draft)|ask\s+me\s+for\s+approval|ask\s+for\s+(?:my\s+)?approval|verify\s+that\s+all\s+fields|do\s+not\s+create|do\s+not\s+send|don't\s+send|send\s+it\s+after\s+approval|send\s+only\s+after\s+approval|then\s+ask\s+for\s+(?:my\s+)?approval)\b"
+        r"|$)",
+        obj,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if body_match:
+        reqs["body"] = body_match.group(1).strip()
+    return reqs
+
+
+def _verify_compose_draft_before_approval(
+    raw_objective: str,
+    obs: PageObservation,
+) -> list[str]:
+    """Verify actual observed DOM draft fields before requesting Send approval.
+
+    Never trusts the original objective text or model-generated approval summary as evidence.
+    """
+    reqs = _extract_email_draft_requirements(raw_objective)
+    if not reqs:
+        return []
+
+    missing: list[str] = []
+    # Scope excerpt checks to the active [DIALOG] section when present.
+    dialog_excerpt = obs.text_excerpt or ""
+    if "[DIALOG]" in dialog_excerpt and "[PAGE]" in dialog_excerpt:
+        dialog_excerpt = dialog_excerpt.split("[PAGE]", 1)[0]
+    norm_dialog = _normalize_ws(dialog_excerpt)
+
+    all_values = [_normalize_ws(e.value) for e in obs.elements if e.value]
+    # Body must come from an actual editable textbox/textarea value, never background text.
+    body_values = [
+        _normalize_ws(e.value)
+        for e in obs.elements
+        if (e.role == "textbox" or e.tag == "textarea") and e.value.strip()
+    ]
+
+    if "recipient" in reqs:
+        rec = reqs["recipient"].lower()
+        if rec not in norm_dialog and not any(rec in v for v in all_values):
+            missing.append(f"recipient '{reqs['recipient']}' not found in active compose dialog")
+
+    if "subject" in reqs:
+        subj = _normalize_ws(reqs["subject"])
+        if subj and not any(subj in v for v in all_values) and subj not in norm_dialog:
+            missing.append(f"subject '{reqs['subject']}' not found in observed compose fields")
+
+    if "body" in reqs:
+        expected_body = _normalize_ws(reqs["body"])
+        if not body_values:
+            missing.append("email body editor is empty (no observed text in textbox/textarea)")
+        elif expected_body and not any(expected_body in bv for bv in body_values):
+            actual_preview = body_values[0][:80]
+            missing.append(
+                f"email body mismatch (observed '{actual_preview}', expected '{reqs['body'][:80]}')"
+            )
+
+    return missing
 
 
 def _selected_dates(obs: PageObservation) -> set[str]:
@@ -225,6 +322,30 @@ class AgentLoop:
         cancel_event: asyncio.Event | None = None,
     ):
         tab_id = self._resolve_tab_id(state)
+        if isinstance(action, NewTabAction) and action.url and current_observation is not None:
+            cur_url = (current_observation.url or "").strip().lower()
+            if cur_url in {"", "about:blank", "chrome://newtab", "chrome://newtab/"}:
+                # Reuse the freshly allocated blank task tab instead of creating a second tab.
+                from app.browser.actions import NavigateAction
+
+                nav_action = NavigateAction(url=action.url, reason=action.reason)
+                if tab_id is not None:
+                    return await self.adapter.execute_action(
+                        tab_id,
+                        nav_action,
+                        expected_observation_id=expected_observation_id,
+                        current_observation=current_observation,
+                        cancel_event=cancel_event,
+                        task_id=state.task_id,
+                    )
+                if self.browser_context is not None:
+                    return await self.executor.execute(
+                        self.browser_context.session,
+                        nav_action,
+                        target_page=self.browser_context.page,
+                        expected_observation_id=expected_observation_id,
+                        requesting_task_id=state.task_id,
+                    )
         if tab_id is not None:
             return await self.adapter.execute_action(
                 tab_id,
@@ -320,6 +441,24 @@ class AgentLoop:
                 next_token_id = None
                 if completed:
                     return state
+                if isinstance(action, RequestApprovalAction):
+                    recovery_feedback = (
+                        f'USER APPROVED your previous request_approval: "{action.summary}". '
+                        "Do NOT call request_approval again for this same action or draft. "
+                        "If the objective asked you to execute the action after approval, proceed with it now "
+                        "(do not modify already-verified fields). If the objective only asked to prepare the "
+                        "draft and get approval without sending, return action_type='done' with the summary."
+                    )
+                elif isinstance(action, ClickAction):
+                    el = next((e for e in obs_before.elements if e.element_id == action.element_id), None)
+                    label = " ".join(filter(None, [el.accessible_name, el.text, el.name] if el else [])).lower()
+                    if "send" in label or "submit" in label:
+                        recovery_feedback = (
+                            "SENSITIVE SEND ACTION ALREADY EXECUTED after user approval. "
+                            "Do NOT click 'Compose' or 'Send' again and do NOT recreate the draft. "
+                            "Check the observation for confirmation (e.g. 'Sending...', 'Message sent', or closed compose dialog). "
+                            "If confirmation is visible or sending is in progress, return action_type='done' now."
+                        )
 
             while len(state.history) < state.max_steps:
                 if cancel_event is not None and cancel_event.is_set():
@@ -599,18 +738,74 @@ class AgentLoop:
                 sem_repeats = state.recent_action_signatures.count(f"sem:{sem_sig}")
                 repeat_count = max(exact_repeats, sem_repeats)
                 if repeat_count == 2:
-                    need_screenshot = True
-                    recovery_feedback = (
-                        f"STALL WARNING: You already tried '{action.action}' on this same target/state. "
-                        "Do NOT repeat the same action. Inspect the annotated screenshot, verify month/year "
-                        "and element context, or choose a different control."
+                    diag = diagnose_failure(
+                        action=action.model_dump(mode="json"),
+                        observation_id=obs_before.observation_id,
+                        repeat_count=repeat_count,
                     )
+                    need_screenshot = diag.needs_screenshot
+                    recovery_feedback = diag.feedback
                 elif repeat_count >= 3:
                     state.status = TaskStatus.FAILED
                     state.error = "Loop detected: agent repeated the same action 3 times without progress."
                     state.touch()
                     await self._emit("task_failed", state, error=state.error)
                     return state
+
+                # Pre-approval draft verification: never request Send approval or click Send
+                # while required observed compose fields (recipient, subject, body) are empty/mismatched.
+                is_send_click = False
+                if isinstance(action, ClickAction):
+                    _el = next((e for e in obs_before.elements if e.element_id == action.element_id), None)
+                    _lbl = " ".join(
+                        filter(None, [_el.accessible_name, _el.text, _el.name] if _el else [])
+                    ).lower()
+                    is_send_click = "send" in _lbl or "submit" in _lbl
+
+                if isinstance(action, RequestApprovalAction) or is_send_click:
+                    draft_issues = _verify_compose_draft_before_approval(objective.raw_objective, obs_before)
+                    if draft_issues:
+                        issue_msg = "; ".join(draft_issues)
+                        state.consecutive_failures += 1
+                        recovery_feedback = (
+                            f"DRAFT VERIFICATION FAILED — do NOT request approval or click Send yet: {issue_msg}. "
+                            "Do not trust intended content from the objective. Inspect the actual [empty] fields "
+                            "in the observation, type the missing/incorrect content into the right editable field, "
+                            "and verify it appears in the next observation before asking for approval."
+                        )
+                        state.history.append(
+                            StepRecord(
+                                step_number=len(state.history) + 1,
+                                url_before=obs_before.url,
+                                url_after=obs_before.url,
+                                thought=decision.thought,
+                                action=action.model_dump(mode="json"),
+                                permission_category="B",
+                                permission_status="block",
+                                permission_rule="draft_verification_failed",
+                                permission_reason=issue_msg,
+                                execution_success=False,
+                                transition_occurred=False,
+                                verified=False,
+                                error=f"Draft verification failed: {issue_msg}",
+                                objective_check_note=issue_msg,
+                                timings=StepTimings(observe_ms=observe_ms, decide_ms=decide_ms),
+                            )
+                        )
+                        state.metrics.total_steps = len(state.history)
+                        state.touch()
+                        await self._emit(
+                            "step_error",
+                            state,
+                            error=f"Draft verification failed: {issue_msg}",
+                        )
+                        if state.consecutive_failures >= state.max_consecutive_failures:
+                            state.status = TaskStatus.FAILED
+                            state.error = f"Draft verification failed: {issue_msg}"
+                            await self._emit("task_failed", state, error=state.error)
+                            return state
+                        cached_obs = None
+                        continue
 
                 # 3–5. CHECK PERMISSIONS -> ACT -> VERIFY
                 paused_or_done, cached_obs = await self._execute_checked_step(
@@ -625,6 +820,25 @@ class AgentLoop:
                 )
                 if paused_or_done:
                     return state
+                if state.history and state.history[-1].error and state.history[-1].execution_success is False:
+                    last_step = state.history[-1]
+                    diag = diagnose_failure(
+                        action=last_step.action,
+                        error=last_step.error,
+                        verification_note=last_step.verification_note,
+                        permission_rule=last_step.permission_rule,
+                        observation_id=obs_before.observation_id,
+                    )
+                    if diag.kind in {
+                        FailureKind.STALE_ELEMENT,
+                        FailureKind.OBSERVATION_STALE,
+                        FailureKind.WRONG_TARGET,
+                        FailureKind.UNVERIFIED_SIDE_EFFECT,
+                    }:
+                        last_step.failure_kind = diag.kind.value
+                        need_screenshot = diag.needs_screenshot
+                        cached_obs = None
+                        recovery_feedback = diag.feedback
 
             # Hit max_steps
             state.status = TaskStatus.FAILED
@@ -736,10 +950,54 @@ class AgentLoop:
                 return True, None
             return False, obs_before
 
-        # Explicit RequestApprovalAction already approved -> treat as acknowledged
+        # Explicit RequestApprovalAction already approved -> record acknowledgment so model doesn't loop.
         if isinstance(action, RequestApprovalAction):
             state.consecutive_failures = 0
+            ack_step = StepRecord(
+                step_number=len(state.history) + 1,
+                url_before=obs_before.url,
+                url_after=obs_before.url,
+                thought=thought,
+                action=_redact_action_for_log(action, obs_before),
+                permission_category=perm.category.value,
+                permission_status=perm.status.value,
+                permission_rule=perm.rule_id,
+                permission_reason=perm.reason,
+                execution_success=True,
+                execution_detail=f"User approved request: {action.summary}",
+                transition_occurred=True,
+                verified=True,
+                verification_note="Explicit approval granted by user. Proceed without re-requesting approval.",
+                timings=StepTimings(observe_ms=observe_ms, decide_ms=decide_ms),
+            )
+            state.history.append(ack_step)
+            state.metrics.total_steps = len(state.history)
+            state.touch()
+            await self._emit(
+                "step_completed",
+                state,
+                step_record=ack_step.model_dump(mode="json"),
+            )
             return False, obs_before
+
+        # Crash-safe side-effect ledger: record sensitive Category B actions BEFORE dispatch
+        # so reconnects/restarts never lose track of an already-dispatched external action.
+        side_effect_entry: SideEffectRecord | None = None
+        if perm.category.value == "B" and not isinstance(action, RequestApprovalAction):
+            target_label = ""
+            if hasattr(action, "element_id") and action.element_id:
+                _el = next((e for e in obs_before.elements if e.element_id == action.element_id), None)
+                target_label = (_el.accessible_name or _el.text or _el.name or action.element_id) if _el else action.element_id
+            side_effect_entry = SideEffectRecord(
+                step_number=len(state.history) + 1,
+                action_name=action.action,
+                target_label=target_label[:60],
+                page_url=obs_before.url,
+                payload_hash=perm.payload_hash,
+                status=SideEffectStatus.DISPATCHED,
+            )
+            state.executed_side_effects.append(side_effect_entry)
+            state.touch()
 
         # 4. ACT (strictly on the task's assigned tab + expected_observation_id via BrowserAdapter)
         try:
@@ -752,6 +1010,9 @@ class AgentLoop:
             )
         except Exception as act_exc:
             if not self.adapter.is_connected or _is_disconnect_error(act_exc):
+                if side_effect_entry is not None:
+                    side_effect_entry.status = SideEffectStatus.UNCERTAIN
+                    side_effect_entry.confirmation_evidence = "Connection lost mid-action; outcome uncertain."
                 err_msg = f"Disconnected during '{action.action}' (execution outcome uncertain; not retried): {act_exc}"
                 state.history.append(
                     StepRecord(
@@ -830,6 +1091,7 @@ class AgentLoop:
         # 5. VERIFY
         verify_start = time.perf_counter()
         obs_after: PageObservation | None = None
+        delta_summary = ""
         if exec_result.success:
             try:
                 is_visual_act = action.action in {"click_at", "drag_between"}
@@ -838,12 +1100,24 @@ class AgentLoop:
                     include_screenshot=is_visual_act,
                 )
                 self._record_obs_metrics(state, obs_after)
+                delta = compute_observation_delta(obs_before, obs_after)
+                delta_summary = delta.summary
                 transition_ok, verify_note = _verify_transition(action, obs_before, obs_after)
                 verified = transition_ok
+                if side_effect_entry is not None:
+                    if transition_ok:
+                        side_effect_entry.status = SideEffectStatus.CONFIRMED
+                        side_effect_entry.confirmation_evidence = (delta_summary or verify_note)[:160]
+                    else:
+                        side_effect_entry.status = SideEffectStatus.UNCERTAIN
+                        side_effect_entry.confirmation_evidence = verify_note[:160]
                 state.consecutive_failures = 0
             except Exception as obs_exc:
                 err_msg = str(obs_exc)
                 if not self.adapter.is_connected or _is_disconnect_error(obs_exc):
+                    if side_effect_entry is not None:
+                        side_effect_entry.status = SideEffectStatus.UNCERTAIN
+                        side_effect_entry.confirmation_evidence = "Post-action verification interrupted by disconnect."
                     state.history.append(
                         StepRecord(
                             step_number=len(state.history) + 1,
@@ -889,6 +1163,9 @@ class AgentLoop:
             transition_ok = False
             verified = False
             verify_note = f"Action failed: {exec_result.error}"
+            if side_effect_entry is not None:
+                side_effect_entry.status = SideEffectStatus.FAILED
+                side_effect_entry.confirmation_evidence = str(exec_result.error or "Execution failed.")[:160]
             state.consecutive_failures += 1
             state.metrics.total_retries += 1
         verify_ms = round((time.perf_counter() - verify_start) * 1000, 1)
@@ -909,6 +1186,7 @@ class AgentLoop:
             transition_occurred=transition_ok,
             verified=verified,
             verification_note=verify_note,
+            delta_summary=delta_summary,
             timings=StepTimings(
                 observe_ms=observe_ms,
                 overlay_ms=obs_before.overlay_latency_ms or 0.0,
