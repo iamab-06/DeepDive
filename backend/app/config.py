@@ -18,11 +18,21 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_model: str = "gemini-3.5-flash-lite"
     gemini_timeout_seconds: float = 20.0
+    max_concurrent_llm_calls: int = 3
+    max_concurrent_tasks: int = 3
+    max_retained_tasks: int = 200
 
-    # Browser driver settings: "managed" (Playwright Chromium) or "cdp" (attach to authorized browser)
+    # Browser driver settings: "extension" (MV3 bridge), "managed" (Playwright Chromium), or "cdp"
     browser_mode: str = "managed"
     cdp_url: str = ""
     browser_profile_dir: str = ""
+    extension_pairing_token: str = ""
+    extension_command_timeout_seconds: float = 20.0
+
+    # PostgreSQL persistence settings (optional; empty disables DB persistence in unit tests)
+    database_url: str = ""
+    database_pool_size: int = 10
+    database_max_overflow: int = 5
 
     allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 

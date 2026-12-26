@@ -115,7 +115,11 @@ class TabOwnershipRegistry:
         pid = id(page)
         existing = self._by_page_id.get(pid)
         if existing is not None:
-            return existing
+            if existing.page is page and not existing.page.is_closed():
+                return existing
+            # Guard against Python id() reuse after GC or closed page wrappers.
+            self._by_page_id.pop(pid, None)
+            self._by_tab_id.pop(existing.tab_id, None)
         tab_id = f"tab_{uuid.uuid4().hex[:8]}"
         rec = TabRecord(
             tab_id=tab_id,
@@ -130,7 +134,12 @@ class TabOwnershipRegistry:
         return rec
 
     def get_by_page(self, page: Page) -> TabRecord | None:
-        return self._by_page_id.get(id(page))
+        rec = self._by_page_id.get(id(page))
+        if rec is None:
+            return None
+        if rec.page is not page:
+            return None
+        return rec
 
     def get_by_id(self, tab_id: str) -> TabRecord | None:
         rec = self._by_tab_id.get(tab_id)
@@ -139,9 +148,49 @@ class TabOwnershipRegistry:
             return None
         return rec
 
+    def get_tabs_for_task(self, task_id: str) -> list[TabRecord]:
+        return [
+            rec
+            for rec in list(self._by_tab_id.values())
+            if rec.assigned_task_id == task_id and not rec.page.is_closed()
+        ]
+
+    def reassign_task_tab(self, old_tab_id: str | None, new_page: Page, task_id: str) -> TabRecord:
+        """Bind a task to a newly opened popup tab and release the previous tab if safe.
+
+        Never adopts a user-owned tab or a tab currently assigned to another task.
+        """
+        existing = self.get_by_page(new_page)
+        if existing is not None:
+            if existing.assigned_task_id is not None and existing.assigned_task_id != task_id:
+                raise RuntimeError(
+                    f"Popup tab '{existing.tab_id}' is assigned to active task '{existing.assigned_task_id}'."
+                )
+            if existing.owner == "user" and existing.assigned_task_id != task_id:
+                raise PermissionError(
+                    f"Refusing to adopt user-owned tab '{existing.tab_id}' for task '{task_id}'."
+                )
+            if existing.assigned_task_id is None:
+                self.assign_task(existing.tab_id, task_id)
+            new_rec = existing
+        else:
+            new_rec = self.register(new_page, owner="agent", task_id=task_id)
+
+        if old_tab_id and old_tab_id != new_rec.tab_id:
+            self.release_task(old_tab_id, task_id)
+        return new_rec
+
+    def release_all_for_task(self, task_id: str) -> None:
+        """Idempotently release every tab currently assigned to `task_id`."""
+        for rec in list(self._by_tab_id.values()):
+            if rec.assigned_task_id == task_id:
+                rec.assigned_task_id = None
+                rec.state = "completed"
+
     def unregister(self, page: Page) -> None:
-        rec = self._by_page_id.pop(id(page), None)
-        if rec is not None:
+        rec = self._by_page_id.get(id(page))
+        if rec is not None and rec.page is page:
+            self._by_page_id.pop(id(page), None)
             self._by_tab_id.pop(rec.tab_id, None)
 
     def sync_pages(self, pages: list[Page]) -> list[TabRecord]:

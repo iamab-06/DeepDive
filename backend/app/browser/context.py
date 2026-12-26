@@ -32,6 +32,12 @@ class TaskBrowserContext:
             )
         return self.page
 
+    def update_page(self, new_tab_id: str, new_page: Page, new_lock: asyncio.Lock) -> None:
+        """Atomically rebind this task context to a newly opened popup tab owned by the task."""
+        self.tab_id = new_tab_id
+        self.page = new_page
+        self.lock = new_lock
+
     def get_tab_index(self) -> int:
         if self.page.is_closed():
             return -1

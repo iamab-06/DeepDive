@@ -15,54 +15,40 @@
           <p class="subtitle" id="backend-status">Checking backend...</p>
         </div>
       </div>
-      <span class="badge" id="task-status">idle</span>
+      <span class="badge" id="task-summary">idle</span>
     </header>
 
     <main class="main">
       <form id="task-form" class="card">
-        <label for="objective">Objective</label>
+        <label for="objective">New Objective</label>
         <textarea
           id="objective"
           rows="3"
-          placeholder="e.g., Open Google Flights and find the cheapest flights from Bangalore to Jammu on 1 January 2027"
+          placeholder="e.g., Find software engineering internships in Bangalore"
           required
         ></textarea>
+        <p id="submit-error" class="error-banner hidden" role="alert"></p>
         <div class="actions">
           <button type="submit" id="start-btn" class="btn primary">Start Task</button>
-          <button type="button" id="stop-btn" class="btn danger" disabled>Stop</button>
         </div>
       </form>
 
-      <!-- Human-in-the-loop Approval Card -->
-      <section id="approval-card" class="card approval hidden">
-        <h2>Approval Required</h2>
-        <p id="approval-reason" class="muted"></p>
-        <pre id="approval-action" class="code"></pre>
-        <div class="actions">
-          <button type="button" id="approve-btn" class="btn primary">Approve</button>
-          <button type="button" id="reject-btn" class="btn danger">Reject</button>
+      <!-- Multi-Task Dashboard -->
+      <section class="card">
+        <div class="section-header">
+          <h2>Tasks</h2>
+          <div class="header-meta">
+            <span id="tasks-count" class="subtitle">0 total</span>
+            <button type="button" id="clear-completed-btn" class="link-btn">Clear finished</button>
+          </div>
         </div>
-      </section>
-
-      <!-- Human-in-the-loop User Handoff Card (Login / CAPTCHA / Clarification) -->
-      <section id="user-card" class="card approval hidden">
-        <h2>User Action Needed</h2>
-        <p id="user-question" class="muted"></p>
-        <input id="user-reply" type="text" placeholder="Optional note (or leave blank after signing in)" style="width:100%; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:6px 8px; margin-bottom:6px; font:inherit;" />
-        <div class="actions">
-          <button type="button" id="resume-btn" class="btn primary">Resume Task</button>
-        </div>
-      </section>
-
-      <!-- Final Result -->
-      <section id="result-card" class="card result hidden">
-        <h2>Result</h2>
-        <p id="result-text"></p>
+        <div id="tasks-empty" class="empty-state">No tasks yet. Submit an objective above to begin.</div>
+        <div id="tasks-list" class="tasks-list"></div>
       </section>
 
       <!-- Open Tabs & Ownership -->
       <section class="card">
-        <div class="timeline-header">
+        <div class="section-header">
           <h2>Browser Tabs</h2>
           <span id="tabs-mode" class="subtitle">disconnected</span>
         </div>
@@ -71,8 +57,8 @@
 
       <!-- Live Execution Timeline -->
       <section class="card timeline-card">
-        <div class="timeline-header">
-          <h2>Execution Timeline</h2>
+        <div class="section-header">
+          <h2>Activity Feed</h2>
           <button type="button" id="clear-btn" class="link-btn">Clear</button>
         </div>
         <ul id="timeline" class="timeline"></ul>

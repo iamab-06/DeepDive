@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import logging
+import re
+import threading
 import time
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -262,84 +264,191 @@ def _build_prompt_context(
     return "\n".join(parts)
 
 
+_TRANSIENT_ERROR_MARKERS = (
+    "503",
+    "UNAVAILABLE",
+    "504",
+    "DEADLINE_EXCEEDED",
+    "429",
+    "RESOURCE_EXHAUSTED",
+    "404",
+    "NOT_FOUND",
+)
+
+_PERMANENT_ERROR_MARKERS = (
+    "401",
+    "UNAUTHENTICATED",
+    "403",
+    "PERMISSION_DENIED",
+    "400",
+    "INVALID_ARGUMENT",
+    "API_KEY_INVALID",
+)
+
+_RETRY_AFTER_RE = re.compile(r"retry[-_ ]?after[\"']?\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+# Per-event-loop shared semaphore registry so concurrent tasks respect max_concurrent_llm_calls.
+_LLM_SEMAPHORES: dict[tuple[int, int], asyncio.Semaphore] = {}
+
+
+def _get_shared_llm_semaphore(limit: int) -> asyncio.Semaphore:
+    bounded = max(1, limit)
+    loop = asyncio.get_running_loop()
+    key = (id(loop), bounded)
+    sem = _LLM_SEMAPHORES.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(bounded)
+        _LLM_SEMAPHORES[key] = sem
+    return sem
+
+
+def _extract_retry_after(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers and hasattr(headers, "get"):
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                val = float(raw)
+                if 0 < val <= 30.0:
+                    return val
+            except ValueError:
+                pass
+    match = _RETRY_AFTER_RE.search(str(exc))
+    if match:
+        try:
+            val = float(match.group(1))
+            if 0 < val <= 30.0:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    msg = str(exc)
+    if any(m in msg for m in _PERMANENT_ERROR_MARKERS):
+        return False
+    return any(m in msg for m in _TRANSIENT_ERROR_MARKERS)
+
+
 class GeminiActionDecider:
-    """Gemini-backed ActionDecider using structured outputs and optional screenshots."""
+    """Gemini-backed ActionDecider using structured outputs, client reuse, async retries, and concurrency caps."""
 
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-
-    def _decide_sync(
+    def __init__(
         self,
+        settings: Settings,
+        *,
+        client: Any | None = None,
+        semaphore: asyncio.Semaphore | None = None,
+        max_retries_per_model: int = 2,
+        base_backoff_seconds: float = 0.6,
+    ) -> None:
+        self.settings = settings
+        self._client = client
+        self._client_lock = threading.Lock()
+        self._semaphore = semaphore
+        self._max_retries_per_model = max(1, max_retries_per_model)
+        self._base_backoff_seconds = max(0.0, base_backoff_seconds)
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is None:
+                self._client = genai.Client(api_key=self.settings.gemini_api_key)
+            return self._client
+
+    def _call_model_sync(
+        self,
+        model_name: str,
+        contents: list[object],
+    ) -> Any:
+        client = self._get_client()
+        return client.models.generate_content(
+            model=model_name,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=AGENT_SYSTEM_INSTRUCTION,
+                response_mime_type="application/json",
+                response_schema=ModelStepOutput,
+                temperature=0.1,
+                http_options=types.HttpOptions(timeout=12_000),
+            ),
+        )
+
+    async def decide(
+        self,
+        *,
         state: TaskState,
         observation: PageObservation,
-        feedback: str | None,
+        feedback: str | None = None,
     ) -> AgentDecision:
-        client = genai.Client(api_key=self.settings.gemini_api_key)
-        prompt_text = _build_prompt_context(state, observation, feedback)
+        if self._client is None and not self.settings.gemini_configured:
+            raise RuntimeError("GEMINI_API_KEY is not configured in backend/.env.")
 
+        prompt_text = _build_prompt_context(state, observation, feedback)
         contents: list[object] = [prompt_text]
         if observation.screenshot_b64:
             png_bytes = base64.b64decode(observation.screenshot_b64)
             contents.append(types.Part.from_bytes(data=png_bytes, mime_type="image/png"))
 
-        start = time.perf_counter()
-        response = None
-        last_exc: Exception | None = None
         models_to_try = [self.settings.gemini_model]
         fb = (self.settings.gemini_fallback_model or "").strip()
         if fb and fb not in models_to_try:
             models_to_try.append(fb)
 
-        for model_name in models_to_try:
-            has_fallback = model_name != models_to_try[-1]
-            max_attempts = 1 if has_fallback else 2
-            for attempt in range(max_attempts):
-                try:
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=AGENT_SYSTEM_INSTRUCTION,
-                            response_mime_type="application/json",
-                            response_schema=ModelStepOutput,
-                            temperature=0.1,
-                            http_options=types.HttpOptions(timeout=12_000),
-                        ),
-                    )
-                    break
-                except Exception as exc:
-                    msg = str(exc)
-                    transient = any(
-                        k in msg
-                        for k in (
-                            "503",
-                            "UNAVAILABLE",
-                            "504",
-                            "DEADLINE_EXCEEDED",
-                            "429",
-                            "RESOURCE_EXHAUSTED",
-                            "404",
-                            "NOT_FOUND",
-                        )
-                    )
-                    last_exc = exc
-                    if transient and attempt + 1 < max_attempts:
-                        time.sleep(0.8)
-                        continue
-                    if transient and has_fallback:
-                        logger.warning(
-                            "Model %s unavailable (%s); falling back to %s",
-                            model_name,
-                            msg[:80],
-                            models_to_try[-1],
-                        )
-                        break
-                    raise
-            if response is not None:
-                break
-        if response is None:
-            raise last_exc or RuntimeError("Gemini call failed without a response.")
-        latency_ms = round((time.perf_counter() - start) * 1000, 1)
+        sem = self._semaphore or _get_shared_llm_semaphore(self.settings.max_concurrent_llm_calls)
+
+        try:
+            async with asyncio.timeout(self.settings.gemini_timeout_seconds):
+                async with sem:
+                    start = time.perf_counter()
+                    response = None
+                    last_exc: Exception | None = None
+
+                    for model_name in models_to_try:
+                        has_fallback = model_name != models_to_try[-1]
+                        max_attempts = 1 if has_fallback else self._max_retries_per_model
+                        for attempt in range(max_attempts):
+                            try:
+                                response = await asyncio.to_thread(
+                                    self._call_model_sync, model_name, contents
+                                )
+                                break
+                            except Exception as exc:
+                                last_exc = exc
+                                transient = _is_transient_error(exc)
+                                if not transient:
+                                    raise
+                                if attempt + 1 < max_attempts:
+                                    retry_after = _extract_retry_after(exc)
+                                    delay = (
+                                        retry_after
+                                        if retry_after is not None
+                                        else self._base_backoff_seconds * (2**attempt)
+                                    )
+                                    await asyncio.sleep(delay)
+                                    continue
+                                if has_fallback:
+                                    logger.warning(
+                                        "Model %s unavailable (%s); falling back to %s",
+                                        model_name,
+                                        str(exc)[:80],
+                                        models_to_try[-1],
+                                    )
+                                    break
+                                raise
+                        if response is not None:
+                            break
+
+                    if response is None:
+                        raise last_exc or RuntimeError("Gemini call failed without a response.")
+                    latency_ms = round((time.perf_counter() - start) * 1000, 1)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Gemini ({self.settings.gemini_model}) timed out after {self.settings.gemini_timeout_seconds:.0f}s (check 503/network)."
+            ) from exc
 
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, ModelStepOutput):
@@ -357,22 +466,3 @@ class GeminiActionDecider:
             latency_ms=latency_ms,
             total_tokens=total_tokens,
         )
-
-    async def decide(
-        self,
-        *,
-        state: TaskState,
-        observation: PageObservation,
-        feedback: str | None = None,
-    ) -> AgentDecision:
-        if not self.settings.gemini_configured:
-            raise RuntimeError("GEMINI_API_KEY is not configured in backend/.env.")
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(self._decide_sync, state, observation, feedback),
-                timeout=self.settings.gemini_timeout_seconds,
-            )
-        except asyncio.TimeoutError as exc:
-            raise TimeoutError(
-                f"Gemini ({self.settings.gemini_model}) timed out after {self.settings.gemini_timeout_seconds:.0f}s (check 503/network)."
-            ) from exc

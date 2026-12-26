@@ -118,8 +118,19 @@ class ActionExecutor:
                 )
 
             pages_after = list(session.pages)
-            new_pages = [p for p in pages_after if p not in pages_before and not p.is_closed()]
-            if popup_page is not None and not popup_page.is_closed() and popup_page not in new_pages:
+            new_pages = [
+                p
+                for p in pages_after
+                if not any(p is prev for prev in pages_before)
+                and not p.is_closed()
+                and session.tab_registry.get_by_page(p) is None
+            ]
+            if (
+                popup_page is not None
+                and not popup_page.is_closed()
+                and not any(popup_page is np for np in new_pages)
+                and session.tab_registry.get_by_page(popup_page) is None
+            ):
                 new_pages.append(popup_page)
 
             opened_new_tab = False
@@ -131,6 +142,8 @@ class ActionExecutor:
                 except Exception:
                     pass
                 opened_new_tab = True
+                if requesting_task_id is not None:
+                    session.tab_registry.register(popup, owner="agent", task_id=requesting_task_id)
                 after_page = popup
                 detail = f"{detail} (opened new tab {popup.url})"
             else:
@@ -327,6 +340,23 @@ class ActionExecutor:
             return f"Pressed key '{action.key}'", None
 
         if isinstance(action, SwitchTabAction):
+            if requesting_task_id is not None:
+                open_pages = session.pages
+                if action.tab_index < 0 or action.tab_index >= len(open_pages):
+                    raise IndexError(f"Tab index {action.tab_index} out of range (0..{len(open_pages) - 1}).")
+                candidate = open_pages[action.tab_index]
+                rec = session.tab_registry.get_by_page(candidate)
+                if rec is None or rec.assigned_task_id != requesting_task_id:
+                    owner_desc = (
+                        f"task '{rec.assigned_task_id}'"
+                        if rec is not None and rec.assigned_task_id
+                        else (f"owner='{rec.owner}'" if rec is not None else "unregistered")
+                    )
+                    raise PermissionError(
+                        f"Task '{requesting_task_id}' cannot switch to tab {action.tab_index} ({owner_desc})."
+                    )
+                # Do not mutate global session._active_page or call bring_to_front() during task execution.
+                return f"Verified task-owned tab {action.tab_index}", None
             await session.switch_tab(action.tab_index)
             return f"Switched to tab {action.tab_index}", None
 
@@ -334,7 +364,12 @@ class ActionExecutor:
             if action.url:
                 _validate_url_scheme(action.url)
             nav_start = time.perf_counter()
-            new_page = await session.new_tab(action.url)
+            new_page = await session.new_tab(
+                action.url,
+                owner="agent",
+                task_id=requesting_task_id,
+                focus=(requesting_task_id is None),
+            )
             nav_ms = round((time.perf_counter() - nav_start) * 1000, 1) if action.url else None
             return f"Opened new tab ({new_page.url})", nav_ms
 

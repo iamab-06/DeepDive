@@ -272,19 +272,21 @@ def test_category_c_url_and_domain_restrictions():
 
 def test_category_c_password_keys_and_selector_injection_blocked():
     engine = PermissionEngine()
-    strict_engine = PermissionEngine(policy=PermissionPolicy(allow_password_entry=False))
+    opt_in_engine = PermissionEngine(policy=PermissionPolicy(allow_password_entry=True))
     obs = _make_observation(
         "https://accounts.example.com",
         [_el("e1", tag="input", name="password", input_type="password")],
     )
 
-    pw_allowed = engine.evaluate(TypeAction(element_id="e1", text="hunter2"), observation=obs)
-    assert pw_allowed.status == PermissionDecisionStatus.ALLOW
-    assert pw_allowed.rule_id == "password_entry_allowed"
-
-    pw_blocked = strict_engine.evaluate(TypeAction(element_id="e1", text="hunter2"), observation=obs)
+    # M2 security hardening: password entry is BLOCKED by default.
+    pw_blocked = engine.evaluate(TypeAction(element_id="e1", text="hunter2"), observation=obs)
     assert pw_blocked.status == PermissionDecisionStatus.BLOCK
     assert pw_blocked.rule_id == "password_entry_blocked"
+
+    # Explicit opt-in policy still works when requested.
+    pw_allowed = opt_in_engine.evaluate(TypeAction(element_id="e1", text="hunter2"), observation=obs)
+    assert pw_allowed.status == PermissionDecisionStatus.ALLOW
+    assert pw_allowed.rule_id == "password_entry_allowed"
 
     bad_id = engine.evaluate(ClickAction(element_id='e1"][onclick="evil()'), observation=obs)
     assert bad_id.status == PermissionDecisionStatus.BLOCK

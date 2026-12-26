@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,8 +11,12 @@ from app.agent.gemini_client import (
     GeminiTimeoutError,
     analyze_task,
 )
-from app.api.tasks import router as tasks_router
+from app.api.chess import router as chess_router
+from app.api.events import get_default_event_bus, router as events_router
+from app.api.extension import router as extension_router
+from app.api.tasks import default_task_manager, router as tasks_router
 from app.config import Settings, get_settings
+from app.db import DatabaseManager, TaskRepository
 from app.schemas.common import (
     EchoRequest,
     EchoResponse,
@@ -27,10 +32,36 @@ logger = logging.getLogger(__name__)
 def create_app() -> FastAPI:
     settings = get_settings()
 
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI):
+        db = DatabaseManager(
+            settings.database_url,
+            pool_size=settings.database_pool_size,
+            max_overflow=settings.database_max_overflow,
+        )
+        default_task_manager.attach_event_bus(get_default_event_bus())
+        if db.is_configured:
+            try:
+                await db.start()
+                if db.session_factory is not None:
+                    repo = TaskRepository(db.session_factory)
+                    recovery = await repo.recover_on_startup()
+                    app.state.db = db
+                    app.state.task_repo = repo
+                    default_task_manager.attach_repository(repo)
+                    loaded = await default_task_manager.load_persisted_tasks()
+                    logger.info("Startup recovery complete: %s (loaded_tasks=%d)", recovery, loaded)
+            except Exception as exc:
+                logger.warning("Database initialization skipped/failed: %s", exc)
+        yield
+        if db.is_configured:
+            await db.close()
+
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
         description="Local backend for DEEPDIVE AI browser agent.",
+        lifespan=_lifespan,
     )
 
     # Explicit CORS allowlist (never "*" in production or for local agents)
@@ -114,6 +145,9 @@ def create_app() -> FastAPI:
             ) from exc
 
     app.include_router(tasks_router)
+    app.include_router(extension_router)
+    app.include_router(chess_router)
+    app.include_router(events_router)
 
     return app
 

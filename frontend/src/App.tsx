@@ -4,6 +4,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  Grid3X3,
   History,
   Home,
   Loader2,
@@ -13,6 +14,7 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
+import ChessBoardInspector from "./components/ChessBoardInspector";
 import {
   analyzeObjective,
   checkHealth,
@@ -21,12 +23,13 @@ import {
   type TaskAnalysisResponse,
 } from "./lib/api";
 
-type NavSection = "home" | "new" | "active" | "history" | "settings";
+type NavSection = "home" | "new" | "active" | "chess" | "history" | "settings";
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: typeof Home }[] = [
   { id: "home", label: "Home", icon: Home },
   { id: "new", label: "New Task", icon: Sparkles },
   { id: "active", label: "Active Tasks", icon: Activity },
+  { id: "chess", label: "Chess Inspector", icon: Grid3X3 },
   { id: "history", label: "History", icon: History },
   { id: "settings", label: "Settings", icon: Settings },
 ];
@@ -183,6 +186,11 @@ export default function App() {
             </p>
           </header>
 
+          {/* Chess Board Inspector (diagnostic) */}
+          {activeNav === "chess" ? (
+            <ChessBoardInspector />
+          ) : (
+            <>
           {/* Objective Form */}
           <form
             onSubmit={handleAnalyze}
@@ -330,6 +338,8 @@ export default function App() {
             </div>
             {echoResult && <p className="mt-2 text-xs text-zinc-400">{echoResult}</p>}
           </section>
+            </>
+          )}
         </div>
       </main>
     </div>

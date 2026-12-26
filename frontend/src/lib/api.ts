@@ -32,6 +32,65 @@ export interface TaskAnalysisResponse {
   analysis: TaskAnalysisPayload;
 }
 
+export interface ExtensionStatusResponse {
+  connected: boolean;
+  browser_name: string;
+  browser_version: string;
+  extension_version: string;
+  connected_at: number | null;
+  last_seen_at: number | null;
+  pending_requests: number;
+}
+
+export interface BrowserTabInfo {
+  tab_id: string;
+  index: number;
+  url: string;
+  title: string;
+  owner: "user" | "agent";
+  active: boolean;
+  state: string;
+  assigned_task_id: string | null;
+  last_task_id: string | null;
+}
+
+export interface BrowserTabsResponse {
+  connected: boolean;
+  attached_via_cdp: boolean;
+  attached_via_extension?: boolean;
+  tabs: BrowserTabInfo[];
+}
+
+export interface ExtractedPieceInfo {
+  color: string;
+  piece_type: string;
+  square: string;
+}
+
+export interface BoardDimensionsInfo {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  device_pixel_ratio: number;
+}
+
+export interface ChessExtractResponse {
+  success: boolean;
+  tab_id: string;
+  url: string;
+  orientation: "white" | "black";
+  fen: string;
+  piece_count: number;
+  side_to_move: "white" | "black";
+  game_status: string;
+  is_game_over: boolean;
+  result_text: string;
+  pieces: ExtractedPieceInfo[];
+  board_bounds: BoardDimensionsInfo;
+  message: string;
+}
+
 const API_BASE_URL = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000";
 
 async function parseErrorMessage(response: Response): Promise<string> {
@@ -67,4 +126,26 @@ export async function analyzeObjective(objective: string): Promise<TaskAnalysisR
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res));
   return (await res.json()) as TaskAnalysisResponse;
+}
+
+export async function getExtensionStatus(): Promise<ExtensionStatusResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/extension/status`);
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as ExtensionStatusResponse;
+}
+
+export async function getBrowserTabs(): Promise<BrowserTabsResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/browser/tabs`);
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as BrowserTabsResponse;
+}
+
+export async function extractChessBoard(tabId: string | number): Promise<ChessExtractResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/chess/extract`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tab_id: tabId }),
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res));
+  return (await res.json()) as ChessExtractResponse;
 }

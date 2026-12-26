@@ -14,8 +14,12 @@ htmlcov/
 .env
 .env.local
 .env.*.local
+.extension_token
 *.pem
 *.key
+*.db
+*.sqlite
+*.sqlite3
 
 # Browser profiles, cookies, and session state
 browser_profile/

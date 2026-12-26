@@ -1,9 +1,14 @@
 import asyncio
+import logging
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 
 from app.agent.manager import TaskManager
 from app.agent.state import TaskState, TaskStatus
+from app.api.extension import _get_bridge
+from app.browser.extension_bridge import ExtensionBrowserAdapter
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["tasks"])
 
@@ -37,19 +42,38 @@ class ResumeRequestBody(BaseModel):
 
 @router.get("/api/browser/tabs")
 async def list_browser_tabs(request: Request) -> dict:
-    return await _get_manager(request).list_shared_tabs()
+    bridge = _get_bridge(request)
+    if bridge.is_connected:
+        try:
+            tabs = await ExtensionBrowserAdapter(bridge).get_tabs()
+            return {
+                "connected": True,
+                "attached_via_cdp": False,
+                "attached_via_extension": True,
+                "tabs": [t.model_dump(mode="json") for t in tabs],
+            }
+        except Exception as exc:
+            logger.warning("Extension get_tabs failed; falling back to Playwright session: %s", exc)
+    result = await _get_manager(request).list_shared_tabs()
+    result.setdefault("attached_via_extension", False)
+    return result
 
 
 @router.post("/api/tasks", response_model=TaskState, status_code=status.HTTP_201_CREATED)
 async def create_task(request: Request, payload: CreateTaskRequest) -> TaskState:
-    return await _get_manager(request).create_and_start_task(
-        objective=payload.objective.strip(),
-        start_url=payload.start_url,
-        max_steps=payload.max_steps,
-        tab_strategy=payload.tab_strategy,  # type: ignore[arg-type]
-        parent_task_id=payload.parent_task_id,
-        keep_tabs_open=payload.keep_tabs_open,
-    )
+    try:
+        return await _get_manager(request).create_and_start_task(
+            objective=payload.objective.strip(),
+            start_url=payload.start_url,
+            max_steps=payload.max_steps,
+            tab_strategy=payload.tab_strategy,  # type: ignore[arg-type]
+            parent_task_id=payload.parent_task_id,
+            keep_tabs_open=payload.keep_tabs_open,
+        )
+    except ConnectionError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.get("/api/tasks", response_model=list[TaskState])

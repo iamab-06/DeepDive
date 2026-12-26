@@ -19,7 +19,7 @@ class PermissionPolicy(BaseModel):
     """Deterministic security policy evaluated independently of any LLM."""
 
     allow_localhost: bool = False
-    allow_password_entry: bool = True
+    allow_password_entry: bool = False
     allowed_domains: list[str] = Field(default_factory=list)
     blocked_domains: list[str] = Field(
         default_factory=lambda: [

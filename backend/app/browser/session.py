@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import logging
 from pathlib import Path
@@ -83,7 +84,16 @@ class BrowserSession:
         self._active_page: Page | None = None
         self._attached_via_cdp: bool = False
         self._disconnected: bool = False
+        self._lifecycle_lock: asyncio.Lock | None = None
+        self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
         self.tab_registry = TabOwnershipRegistry()
+
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lifecycle_lock is None or self._lifecycle_lock_loop is not loop:
+            self._lifecycle_lock = asyncio.Lock()
+            self._lifecycle_lock_loop = loop
+        return self._lifecycle_lock
 
     @property
     def attached_via_cdp(self) -> bool:
@@ -109,54 +119,63 @@ class BrowserSession:
         if self.is_connected:
             return
 
-        # Clean up stale state if reconnecting after a disconnect.
-        if self._playwright is not None:
-            await self.close()
+        async with self._get_lifecycle_lock():
+            if self.is_connected:
+                return
 
-        self._disconnected = False
-        self._playwright = await async_playwright().start()
+            # Clean up stale state if reconnecting after a disconnect.
+            if self._playwright is not None:
+                await self.close()
 
-        if self.cdp_url:
-            validated = validate_cdp_url(self.cdp_url)
-            logger.info("Connecting to authorized browser via CDP: %s", validated)
-            self._browser = await self._playwright.chromium.connect_over_cdp(validated)
-            self._browser.on("disconnected", self._on_browser_disconnected)
-            self._attached_via_cdp = True
-            self._context = (
-                self._browser.contexts[0]
-                if self._browser.contexts
-                else await self._browser.new_context(viewport=self.viewport)
-            )
-        elif self.user_data_dir:
-            Path(self.user_data_dir).mkdir(parents=True, exist_ok=True)
-            self._context = await self._playwright.chromium.launch_persistent_context(
-                user_data_dir=self.user_data_dir,
-                headless=self.headless,
-                viewport=self.viewport,
-            )
-        else:
-            self._browser = await self._playwright.chromium.launch(headless=self.headless)
-            self._browser.on("disconnected", self._on_browser_disconnected)
-            self._context = await self._browser.new_context(viewport=self.viewport)
+            self._disconnected = False
+            try:
+                self._playwright = await async_playwright().start()
 
-        self._context.set_default_timeout(self.default_timeout_ms)
-        if self._context.pages:
-            self.tab_registry.sync_pages(self._context.pages)
-            self._active_page = self._context.pages[0]
-        else:
-            page = await self._context.new_page()
-            self.tab_registry.register(page, owner="agent" if not self._attached_via_cdp else "user")
-            self._active_page = page
-        logger.info(
-            "BrowserSession started (cdp=%s, headless=%s, tabs=%d)",
-            self._attached_via_cdp,
-            self.headless,
-            len(self.pages),
-        )
+                if self.cdp_url:
+                    validated = validate_cdp_url(self.cdp_url)
+                    logger.info("Connecting to authorized browser via CDP: %s", validated)
+                    self._browser = await self._playwright.chromium.connect_over_cdp(validated)
+                    self._browser.on("disconnected", self._on_browser_disconnected)
+                    self._attached_via_cdp = True
+                    self._context = (
+                        self._browser.contexts[0]
+                        if self._browser.contexts
+                        else await self._browser.new_context(viewport=self.viewport)
+                    )
+                elif self.user_data_dir:
+                    Path(self.user_data_dir).mkdir(parents=True, exist_ok=True)
+                    self._context = await self._playwright.chromium.launch_persistent_context(
+                        user_data_dir=self.user_data_dir,
+                        headless=self.headless,
+                        viewport=self.viewport,
+                    )
+                else:
+                    self._browser = await self._playwright.chromium.launch(headless=self.headless)
+                    self._browser.on("disconnected", self._on_browser_disconnected)
+                    self._context = await self._browser.new_context(viewport=self.viewport)
+
+                self._context.set_default_timeout(self.default_timeout_ms)
+                if self._context.pages:
+                    self.tab_registry.sync_pages(self._context.pages)
+                    self._active_page = self._context.pages[0]
+                else:
+                    page = await self._context.new_page()
+                    self.tab_registry.register(page, owner="agent" if not self._attached_via_cdp else "user")
+                    self._active_page = page
+                logger.info(
+                    "BrowserSession started (cdp=%s, headless=%s, tabs=%d)",
+                    self._attached_via_cdp,
+                    self.headless,
+                    len(self.pages),
+                )
+            except Exception:
+                await self.close()
+                raise
 
     async def reconnect(self) -> None:
         """Disconnect cleanly and re-attach to the configured browser / CDP endpoint."""
-        await self.close()
+        async with self._get_lifecycle_lock():
+            await self.close()
         await self.start()
 
     def _require_context(self) -> BrowserContext:

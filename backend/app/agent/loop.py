@@ -8,7 +8,7 @@ from typing import Any
 from app.agent.objective import ObjectiveValidator, TaskObjective, extract_objective
 from app.agent.provider import ActionDecider
 from app.agent.state import PendingApproval, StepRecord, StepTimings, TaskState, TaskStatus
-from app.browser import ActionExecutor, BrowserSession, PageObserver, TaskBrowserContext
+from app.browser import ActionExecutor, BrowserAdapter, BrowserSession, PageObserver, PlaywrightBrowserAdapter, TaskBrowserContext
 from app.browser.actions import (
     AskUserAction,
     BrowserAction,
@@ -85,6 +85,23 @@ def _selected_dates(obs: PageObservation) -> set[str]:
     return {e.data_date for e in obs.elements if e.data_date and e.aria_selected is True}
 
 
+def _is_disconnect_error(exc: BaseException | str) -> bool:
+    if isinstance(exc, (ConnectionError, BrokenPipeError)):
+        return True
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "extension is not connected",
+            "extension disconnected",
+            "browser disconnected",
+            "disconnected",
+            "connection closed",
+            "target page, context or browser has been closed",
+        )
+    )
+
+
 def _verify_transition(
     action: BrowserAction,
     obs_before: PageObservation,
@@ -109,14 +126,21 @@ def _verify_transition(
         return True, f"Selected date updated to {', '.join(sorted(dates_after))}."
     if forms_changed:
         return True, "Form field or dropdown value updated."
-    if text_changed:
-        return True, "Page content updated."
     if visual_changed:
         return True, "Visual canvas/board state updated."
+    # For coordinate-based visual actions (click_at / drag_between), ignore unrelated
+    # background text_excerpt ticks (e.g. live player counters on Lichess) when screenshot
+    # hashes exist and did not change.
+    is_visual_act = action.action in {"click_at", "drag_between"}
+    has_hashes = obs_before.screenshot_hash is not None and obs_after.screenshot_hash is not None
+    if text_changed and not (is_visual_act and has_hashes):
+        return True, "Page content updated."
     if count_changed:
         return True, f"UI structure changed ({obs_before.element_count} -> {obs_after.element_count} elements)."
     if action.action in {"wait", "scroll", "press_key", "move_mouse"}:
         return True, f"{action.action} completed without DOM diff."
+    if is_visual_act and has_hashes and not visual_changed:
+        return False, "Screenshot unchanged after visual coordinate action (possible miss or no-op)."
     return False, "No URL, form value, date selection, or visible text change detected after action."
 
 
@@ -129,15 +153,25 @@ class AgentLoop:
     def __init__(
         self,
         *,
-        session: BrowserSession,
-        observer: PageObserver,
-        executor: ActionExecutor,
+        adapter: BrowserAdapter | None = None,
+        session: BrowserSession | None = None,
+        observer: PageObserver | None = None,
+        executor: ActionExecutor | None = None,
         permissions: PermissionEngine,
         decider: ActionDecider,
         objective_validator: ObjectiveValidator | None = None,
         browser_context: TaskBrowserContext | None = None,
         on_event: EventCallback | None = None,
     ) -> None:
+        if adapter is None:
+            if session is None:
+                raise ValueError("AgentLoop requires either 'adapter' or 'session'.")
+            adapter = PlaywrightBrowserAdapter(
+                session=session,
+                observer=observer or PageObserver(),
+                executor=executor or ActionExecutor(),
+            )
+        self.adapter: BrowserAdapter = adapter
         self.session = session
         self.observer = observer
         self.executor = executor
@@ -155,6 +189,62 @@ class AgentLoop:
         if self.browser_context is not None:
             return self.browser_context.get_page()
         return None
+
+    def _resolve_tab_id(self, state: TaskState) -> str | None:
+        if self.browser_context is not None:
+            return self.browser_context.tab_id
+        return state.assigned_tab_id
+
+    async def _observe(
+        self,
+        state: TaskState,
+        *,
+        include_screenshot: bool = False,
+    ) -> PageObservation:
+        tab_id = self._resolve_tab_id(state)
+        if tab_id is not None:
+            return await self.adapter.observe(
+                tab_id,
+                include_screenshot=include_screenshot,
+            )
+        if isinstance(self.adapter, PlaywrightBrowserAdapter):
+            return await self.adapter.observer.observe(
+                self.adapter.session,
+                target_page=self._target_page(),
+                include_screenshot=include_screenshot,
+            )
+        raise RuntimeError(f"Task '{state.task_id}' has no assigned tab_id for adapter '{self.adapter.mode}'.")
+
+    async def _execute_action(
+        self,
+        state: TaskState,
+        action: BrowserAction,
+        *,
+        expected_observation_id: str | None = None,
+        current_observation: PageObservation | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ):
+        tab_id = self._resolve_tab_id(state)
+        if tab_id is not None:
+            return await self.adapter.execute_action(
+                tab_id,
+                action,
+                expected_observation_id=expected_observation_id,
+                current_observation=current_observation,
+                cancel_event=cancel_event,
+                task_id=state.task_id,
+            )
+        if isinstance(self.adapter, PlaywrightBrowserAdapter):
+            return await self.adapter.executor.execute(
+                self.adapter.session,
+                action,
+                target_page=self._target_page(),
+                expected_observation_id=expected_observation_id,
+                current_observation=current_observation,
+                cancel_event=cancel_event,
+                requesting_task_id=state.task_id,
+            )
+        raise RuntimeError(f"Task '{state.task_id}' has no assigned tab_id for adapter '{self.adapter.mode}'.")
 
     async def _emit(self, event_type: str, state: TaskState, **extra: Any) -> None:
         if self._on_event is None:
@@ -184,6 +274,7 @@ class AgentLoop:
         cancel_event: asyncio.Event | None = None,
         approval_token_id: str | None = None,
         user_response: str | None = None,
+        instruction_queue: asyncio.Queue[str] | None = None,
     ) -> TaskState:
         started_at = time.perf_counter()
         state.status = TaskStatus.RUNNING
@@ -210,9 +301,7 @@ class AgentLoop:
             # If resuming an approved Category B action, execute it first under the exact token.
             if self._pending_action is not None and next_token_id is not None:
                 action = self._pending_action
-                obs_before = self._pending_observation or await self.observer.observe(
-                    self.session, target_page=self._target_page()
-                )
+                obs_before = self._pending_observation or await self._observe(state)
                 self._pending_action = None
                 self._pending_observation = None
                 state.pending_approval = None
@@ -239,6 +328,26 @@ class AgentLoop:
                     await self._emit("task_cancelled", state)
                     return state
 
+                # Drain any queued follow-up instructions at this safe boundary (between actions).
+                if instruction_queue is not None:
+                    new_instructions: list[str] = []
+                    while True:
+                        try:
+                            new_instructions.append(instruction_queue.get_nowait())
+                        except asyncio.QueueEmpty:
+                            break
+                    if new_instructions:
+                        joined = "; ".join(i.strip() for i in new_instructions if i.strip())
+                        if joined:
+                            note = f"FOLLOW-UP USER INSTRUCTION(S): {joined}"
+                            recovery_feedback = f"{recovery_feedback}\n{note}" if recovery_feedback else note
+                            existing_ctx = state.context_summary or ""
+                            state.context_summary = (
+                                f"{existing_ctx}\n{note}".strip()
+                            )[-2000:]
+                            state.touch()
+                            await self._emit("instruction_received", state, instructions=new_instructions)
+
                 # 1. OBSERVE (reuse previous post-action observation when safe to save latency;
                 # auto-enable annotated Set-of-Mark screenshots on visual calendar/date-picker UIs).
                 reused = False
@@ -250,11 +359,19 @@ class AgentLoop:
                     reused = True
                     state.metrics.reused_observations += 1
                 else:
-                    obs_before = await self.observer.observe(
-                        self.session,
-                        target_page=self._target_page(),
-                        include_screenshot=need_screenshot,
-                    )
+                    try:
+                        obs_before = await self._observe(
+                            state,
+                            include_screenshot=need_screenshot,
+                        )
+                    except Exception as obs_exc:
+                        if not self.adapter.is_connected or _is_disconnect_error(obs_exc):
+                            state.status = TaskStatus.INTERRUPTED
+                            state.error = f"Disconnected during observation: {obs_exc}"
+                            state.touch()
+                            await self._emit("task_interrupted", state, error=state.error)
+                            return state
+                        raise
                     observe_ms = obs_before.observation_latency_ms
                     self._record_obs_metrics(state, obs_before)
                 cached_obs = None
@@ -624,23 +741,88 @@ class AgentLoop:
             state.consecutive_failures = 0
             return False, obs_before
 
-        # 4. ACT (strictly on the task's assigned page + expected_observation_id)
-        exec_result = await self.executor.execute(
-            self.session,
-            action,
-            target_page=self._target_page(),
-            expected_observation_id=obs_before.observation_id or None,
-            current_observation=obs_before,
-            cancel_event=cancel_event,
-            requesting_task_id=state.task_id,
-        )
-        # If a click opened a target="_blank" popup tab, bind this task to that new tab.
-        if exec_result.success and exec_result.opened_new_tab and self.browser_context is not None:
-            for p in reversed(self.session.pages):
-                if p.url == exec_result.url_after and p is not self.browser_context.page:
-                    self.session.tab_registry.register(p, owner="agent", task_id=state.task_id)
-                    self.browser_context.page = p
+        # 4. ACT (strictly on the task's assigned tab + expected_observation_id via BrowserAdapter)
+        try:
+            exec_result = await self._execute_action(
+                state,
+                action,
+                expected_observation_id=obs_before.observation_id or None,
+                current_observation=obs_before,
+                cancel_event=cancel_event,
+            )
+        except Exception as act_exc:
+            if not self.adapter.is_connected or _is_disconnect_error(act_exc):
+                err_msg = f"Disconnected during '{action.action}' (execution outcome uncertain; not retried): {act_exc}"
+                state.history.append(
+                    StepRecord(
+                        step_number=len(state.history) + 1,
+                        url_before=obs_before.url,
+                        url_after=obs_before.url,
+                        thought=thought,
+                        action=_redact_action_for_log(action, obs_before),
+                        permission_category=perm.category.value,
+                        permission_status=perm.status.value,
+                        permission_rule=perm.rule_id,
+                        permission_reason=perm.reason,
+                        execution_success=None,
+                        error=err_msg,
+                        transition_occurred=None,
+                        verified=False,
+                        verification_note="Connection lost mid-action; outcome uncertain.",
+                        timings=StepTimings(observe_ms=observe_ms, decide_ms=decide_ms),
+                    )
+                )
+                state.metrics.total_steps = len(state.history)
+                state.status = TaskStatus.INTERRUPTED
+                state.error = err_msg
+                state.touch()
+                await self._emit("task_interrupted", state, error=state.error)
+                return True, None
+            raise
+        # Synchronously rebind to a newly opened tab BEFORE post-action verification
+        # so the agent observes the new tab immediately instead of re-observing the old
+        # portal tab and creating duplicate tabs.
+        if (
+            exec_result.success
+            and exec_result.opened_new_tab
+            and exec_result.new_tab_id
+            and not isinstance(self.adapter, PlaywrightBrowserAdapter)
+        ):
+            state.assigned_tab_id = exec_result.new_tab_id
+            state.current_url = exec_result.url_after
+            state.touch()
+
+        # If a click opened a target="_blank" popup tab under Playwright, rebind atomically.
+        if (
+            exec_result.success
+            and exec_result.opened_new_tab
+            and self.browser_context is not None
+            and isinstance(self.adapter, PlaywrightBrowserAdapter)
+        ):
+            pw_session = self.adapter.session
+            old_tab_id = self.browser_context.tab_id
+            old_page = self.browser_context.page
+            candidate = None
+            for p in reversed(pw_session.pages):
+                if p is old_page or p.is_closed():
+                    continue
+                rec = pw_session.tab_registry.get_by_page(p)
+                if rec is not None and rec.assigned_task_id == state.task_id and p.url == exec_result.url_after:
+                    candidate = p
                     break
+                if rec is None and p.url == exec_result.url_after:
+                    candidate = p
+                    break
+            if candidate is not None:
+                try:
+                    new_rec = pw_session.tab_registry.reassign_task_tab(
+                        old_tab_id, candidate, state.task_id
+                    )
+                    self.browser_context.update_page(new_rec.tab_id, candidate, new_rec.lock)
+                    state.assigned_tab_id = new_rec.tab_id
+                    state.touch()
+                except (RuntimeError, PermissionError):
+                    pass
         state.metrics.total_browser_actions += 1
         state.metrics.total_execute_ms = round(state.metrics.total_execute_ms + exec_result.latency_ms, 1)
         state.current_url = exec_result.url_after
@@ -651,9 +833,8 @@ class AgentLoop:
         if exec_result.success:
             try:
                 is_visual_act = action.action in {"click_at", "drag_between"}
-                obs_after = await self.observer.observe(
-                    self.session,
-                    target_page=self._target_page(),
+                obs_after = await self._observe(
+                    state,
                     include_screenshot=is_visual_act,
                 )
                 self._record_obs_metrics(state, obs_after)
@@ -662,9 +843,41 @@ class AgentLoop:
                 state.consecutive_failures = 0
             except Exception as obs_exc:
                 err_msg = str(obs_exc)
-                if not self.session.is_connected or "closed" in err_msg.lower() or "disconnected" in err_msg.lower():
+                if not self.adapter.is_connected or _is_disconnect_error(obs_exc):
+                    state.history.append(
+                        StepRecord(
+                            step_number=len(state.history) + 1,
+                            url_before=exec_result.url_before,
+                            url_after=exec_result.url_after,
+                            thought=thought,
+                            action=_redact_action_for_log(action, obs_before),
+                            permission_category=perm.category.value,
+                            permission_status=perm.status.value,
+                            permission_rule=perm.rule_id,
+                            permission_reason=perm.reason,
+                            execution_success=True,
+                            execution_detail=exec_result.detail,
+                            error=f"Disconnected during post-action verification: {err_msg}",
+                            transition_occurred=None,
+                            verified=False,
+                            verification_note="Action executed, but verification was interrupted by disconnection.",
+                            timings=StepTimings(
+                                observe_ms=observe_ms,
+                                decide_ms=decide_ms,
+                                execute_ms=exec_result.latency_ms,
+                            ),
+                        )
+                    )
+                    state.metrics.total_steps = len(state.history)
+                    state.status = TaskStatus.INTERRUPTED
+                    state.error = f"Disconnected during post-action verification: {err_msg}"
+                    state.touch()
+                    await self._emit("task_interrupted", state, error=state.error)
+                    return True, None
+                if "closed" in err_msg.lower():
                     state.status = TaskStatus.FAILED
                     state.error = err_msg
+                    state.touch()
                     await self._emit("task_failed", state, error=state.error)
                     return True, None
                 # Action itself succeeded, but page is still transitioning: do not repeat click.

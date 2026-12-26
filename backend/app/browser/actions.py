@@ -324,5 +324,6 @@ class ActionExecutionResult(BaseModel):
     url_before: str
     url_after: str
     opened_new_tab: bool = False
+    new_tab_id: str | None = None
     detail: str = ""
     error: str | None = None

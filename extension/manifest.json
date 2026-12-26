@@ -1,12 +1,21 @@
 {
   "manifest_version": 3,
   "name": "DEEPDIVE AI",
-  "version": "0.1.0",
-  "description": "Autonomous browser agent side panel for DEEPDIVE AI.",
-  "permissions": ["sidePanel"],
+  "version": "0.2.0",
+  "description": "Hybrid autonomous browser agent bridge and multi-task side panel for DEEPDIVE AI.",
+  "permissions": [
+    "sidePanel",
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "debugger"
+  ],
   "host_permissions": [
     "http://127.0.0.1:8000/*",
-    "http://localhost:8000/*"
+    "http://localhost:8000/*",
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"

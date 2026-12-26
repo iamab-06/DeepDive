@@ -5,13 +5,44 @@ from pydantic import BaseModel, Field
 
 
 class TaskStatus(str, Enum):
+    QUEUED = "queued"
     PENDING = "pending"
     RUNNING = "running"
+    PAUSED = "paused"
     AWAITING_APPROVAL = "awaiting_approval"
     AWAITING_USER = "awaiting_user"
+    INTERRUPTED = "interrupted"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+TERMINAL_TASK_STATUSES: frozenset[TaskStatus] = frozenset({
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.CANCELLED,
+})
+
+VALID_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
+    TaskStatus.PENDING: frozenset({TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}),
+    TaskStatus.QUEUED: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}),
+    TaskStatus.RUNNING: frozenset({
+        TaskStatus.PAUSED,
+        TaskStatus.AWAITING_APPROVAL,
+        TaskStatus.AWAITING_USER,
+        TaskStatus.INTERRUPTED,
+        TaskStatus.COMPLETED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+    }),
+    TaskStatus.PAUSED: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}),
+    TaskStatus.AWAITING_APPROVAL: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}),
+    TaskStatus.AWAITING_USER: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}),
+    TaskStatus.INTERRUPTED: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED, TaskStatus.FAILED}),
+    TaskStatus.COMPLETED: frozenset(),
+    TaskStatus.FAILED: frozenset(),
+    TaskStatus.CANCELLED: frozenset(),
+}
 
 
 class StepTimings(BaseModel):
@@ -96,3 +127,14 @@ class TaskState(BaseModel):
 
     def touch(self) -> None:
         self.updated_at = datetime.now(timezone.utc)
+
+    def can_transition(self, target: TaskStatus) -> bool:
+        if self.status == target:
+            return True
+        return target in VALID_TRANSITIONS.get(self.status, frozenset())
+
+    def transition_to(self, target: TaskStatus) -> None:
+        if not self.can_transition(target):
+            raise ValueError(f"Invalid task state transition: {self.status.value} -> {target.value}")
+        self.status = target
+        self.touch()
