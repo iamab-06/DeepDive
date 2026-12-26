@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agent.loop import AgentLoop
-from app.agent.provider import ActionDecider, GeminiActionDecider
+from app.agent.provider import ActionDecider, create_action_decider
 from app.agent.state import TERMINAL_TASK_STATUSES, TaskState, TaskStatus
 from app.browser import (
     ActionExecutor,
@@ -84,7 +84,7 @@ class TaskManager:
         max_retained_tasks: int | None = None,
     ) -> None:
         cfg = get_settings()
-        self._decider_factory = decider_factory or (lambda: GeminiActionDecider(get_settings()))
+        self._decider_factory = decider_factory or (lambda: create_action_decider(get_settings()))
         self._session_factory = session_factory or _default_session_factory
         self._policy_factory = policy_factory or PermissionPolicy
         self._extension_bridge_getter = extension_bridge_getter

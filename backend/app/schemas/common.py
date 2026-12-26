@@ -6,8 +6,14 @@ class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     service: str
     version: str
+    llm_provider: str = "gemini"
+    active_provider: str = "Gemini"
+    active_model: str = ""
+    provider_configured: bool = False
     gemini_configured: bool
     gemini_model: str
+    groq_configured: bool = False
+    groq_model: str = ""
 
 
 class EchoRequest(BaseModel):

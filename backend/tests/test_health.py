@@ -18,8 +18,65 @@ def test_health_endpoint():
     data = res.json()
     assert data["status"] == "ok"
     assert data["service"] == "DEEPDIVE AI Backend"
+    assert "llm_provider" in data
+    assert "active_provider" in data
+    assert "active_model" in data
+    assert "provider_configured" in data
     assert "gemini_configured" in data
     assert "gemini_model" in data
+    assert "api_key" not in str(data).lower()
+
+
+def test_health_reports_selected_provider_without_leaking_keys():
+    from app.config import Settings, get_settings
+
+    # Gemini selected
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        llm_provider="gemini",
+        gemini_api_key="AIza_secret_never_leak",
+        gemini_model="gemini-3.5-flash-lite",
+        groq_api_key="",
+    )
+    try:
+        res_g = client.get("/health")
+        assert res_g.status_code == 200
+        g = res_g.json()
+        assert g["llm_provider"] == "gemini"
+        assert g["active_provider"] == "Gemini"
+        assert g["active_model"] == "gemini-3.5-flash-lite"
+        assert g["provider_configured"] is True
+        assert "AIza_secret_never_leak" not in res_g.text
+
+        # Groq selected
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_secret_never_leak",
+            groq_model="qwen/qwen3.8-27b",
+            gemini_api_key="AIza_secret_never_leak",
+        )
+        res_q = client.get("/health")
+        assert res_q.status_code == 200
+        q = res_q.json()
+        assert q["llm_provider"] == "groq"
+        assert q["active_provider"] == "Groq"
+        assert q["active_model"] == "qwen/qwen3.8-27b"
+        assert q["provider_configured"] is True
+        assert "gsk_secret_never_leak" not in res_q.text
+        assert "AIza_secret_never_leak" not in res_q.text
+
+        # Missing metadata / unknown provider handled gracefully
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            llm_provider="custom_unknown",
+            groq_api_key="",
+            gemini_api_key="",
+        )
+        res_u = client.get("/health")
+        assert res_u.status_code == 200
+        u = res_u.json()
+        assert u["provider_configured"] is False
+        assert u["active_model"] == ""
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
 
 
 def test_echo_valid_message():

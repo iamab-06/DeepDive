@@ -732,8 +732,17 @@ function initSidePanel() {
       const res = await fetch(`${API_BASE}/health`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      dot.className = "dot online";
-      backendStatus.textContent = `Online · ${data.gemini_model}`;
+      const provider = data.active_provider || (data.llm_provider === "groq" ? "Groq" : data.gemini_model ? "Gemini" : "Unknown");
+      const model = data.active_model || data.gemini_model || "";
+      const configured = data.provider_configured !== false;
+      dot.className = configured ? "dot online" : "dot offline";
+      if (!configured) {
+        backendStatus.textContent = `Online · ${provider} (key missing)`;
+      } else if (model) {
+        backendStatus.textContent = `Online · ${provider} · ${model}`;
+      } else {
+        backendStatus.textContent = `Online · ${provider}`;
+      }
     } catch {
       dot.className = "dot offline";
       backendStatus.textContent = "Backend offline (127.0.0.1:8000)";

@@ -10,9 +10,10 @@
 |---|---|
 | **Phase 1 — Core Agent Foundation** (Browser Driver, Permissions, AgentLoop, CBVI, VPVE, M1 Concurrency, M4/M4.1 Extension Bridge, M7/M7.1/M7.1.2 Chess Grounding & Inspector) | **COMPLETE AND DOCUMENTED** |
 | **M2 — Persistent Backend & Event Infrastructure** (PostgreSQL 18, SQLAlchemy 2.0 Async, Alembic, Startup Recovery, Hashed Approvals, Append-Only Audit Logs, `/ws/events`) | **COMPLETE AND DOCUMENTED** |
+| **Phase 2 — Multi-Provider LLM Integration** (`LLM_PROVIDER=gemini\|groq`, experimental `GroqQwenActionDecider`, strict JSON Schema, `GROQ_MAX_COMPLETION_TOKENS`, backend-authoritative `/health` status) | **COMPLETE (Qwen experimental)** |
 | **M3 — Unified Dashboard & Follow-Up UX** | **NOT STARTED** |
 
-**Verified Test Results:** Backend **105 passed, 0 failed** (including live PostgreSQL 18.3 integration) · Extension tests **PASS** · Frontend production build **PASS**.
+**Verified Test Results:** Backend **114 passed, 1 skipped** (opt-in live Groq vision test passed separately) · Extension tests **PASS** · Frontend production build **PASS**.
 
 ---
 
@@ -27,6 +28,10 @@
 - **Independent Deterministic Permission Engine**: Category A/B/C policy outside the LLM, URL/IP validation, `allow_password_entry=False` by default, and single-use expiring SHA-256 payload-bound approval tokens.
 - **Durable PostgreSQL 18 Persistence (M2)**: Async SQLAlchemy 2.0 + Alembic (`0001_initial_m2`) persisting `tasks`, `task_events`, `approvals` (hashed tokens only), and append-only `permission_audit_logs`, with safe startup recovery (`running`/`queued` → `interrupted`, never auto-replaying uncertain browser actions).
 - **Global Event Infrastructure (M2)**: `/ws/events` and `GET /api/events?after_seq=N` with monotonic sequence numbers, multi-client broadcasting, and durable database replay.
+- **Multi-Provider LLM Support (Phase 2)**:
+  - **Primary / default (`LLM_PROVIDER=gemini`)**: `GeminiActionDecider` (client reuse, fallback, concurrency semaphore).
+  - **Experimental (`LLM_PROVIDER=groq`)**: `GroqQwenActionDecider` (`qwen/qwen3.8-27b`) with strict 30-field JSON Schema, `image_url` multimodal support (≥32×32 px), `GROQ_MAX_COMPLETION_TOKENS=512`, non-retried TPM `Request too large` detection, and secret redaction. **No automatic cross-provider fallback.**
+  - **Authoritative Status**: `/health` reports `active_provider`, `active_model`, and `provider_configured` (never keys), rendered directly by the MV3 side panel.
 - **Visual Grounding & Chess Foundations (CBVI / VPVE / M7)**: Set-of-Mark annotations, `scale: 1` HiDPI screenshots with SHA-256 hashing, `ChessState` legal-move engine, `ChessGameRunner`, `POST /api/chess/extract`, and the React **Chess Board Inspector**.
 
 ---
@@ -43,7 +48,10 @@ copy .env.example .env
 ```
 
 Set in `backend/.env` (never commit):
+- `LLM_PROVIDER=gemini` (default) or `groq` (experimental)
 - `GEMINI_API_KEY=<your-key>`
+- `GROQ_API_KEY=<your-key>` (only when `LLM_PROVIDER=groq`)
+- `GROQ_MAX_COMPLETION_TOKENS=512` (range `128`–`8192`)
 - `BROWSER_MODE=extension` (or `managed` / `cdp`)
 - `DATABASE_URL=postgresql+asyncpg://<user>:<password>@127.0.0.1:5432/deepdive`
 
@@ -98,6 +106,7 @@ npm --prefix C:\DeepDive\frontend run build
 
 - **[Phase 1 Learning Notes](docs/PHASE_1_LEARNING_NOTES.md)** — Complete architecture, execution loop, permissions, visual grounding, concurrency, and extension bridge (with Mermaid diagrams)
 - **[M2 Learning Notes](docs/M2_LEARNING_NOTES.md)** — PostgreSQL, SQLAlchemy async, Alembic, ER diagram, transactions, global events, and startup recovery
+- **[LLM Providers](docs/LLM_PROVIDERS.md)** — Gemini default, experimental Groq/Qwen integration, strict JSON Schema, token budgets, vision status, and benchmarks
 - [`docs/DATABASE_DESIGN.md`](docs/DATABASE_DESIGN.md) — Implemented PostgreSQL schema, migrations, and recovery reference
 - [`docs/TASK_MANAGEMENT.md`](docs/TASK_MANAGEMENT.md) — `TaskManager`, concurrency, and WebSockets
 - [`docs/PERMISSION_ENGINE.md`](docs/PERMISSION_ENGINE.md) — Category A/B/C rules & approval tokens

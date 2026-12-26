@@ -104,11 +104,30 @@ def create_app() -> FastAPI:
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health(cfg: Settings = Depends(get_settings)) -> HealthResponse:
+        provider_key = (cfg.llm_provider or "gemini").strip().lower()
+        if provider_key == "groq":
+            active_provider = "Groq"
+            active_model = cfg.groq_model
+            provider_configured = cfg.groq_configured
+        elif provider_key == "gemini":
+            active_provider = "Gemini"
+            active_model = cfg.gemini_model
+            provider_configured = cfg.gemini_configured
+        else:
+            active_provider = provider_key or "Unknown"
+            active_model = ""
+            provider_configured = False
         return HealthResponse(
             service=cfg.app_name,
             version=cfg.app_version,
+            llm_provider=provider_key,
+            active_provider=active_provider,
+            active_model=active_model,
+            provider_configured=provider_configured,
             gemini_configured=cfg.gemini_configured,
             gemini_model=cfg.gemini_model,
+            groq_configured=cfg.groq_configured,
+            groq_model=cfg.groq_model,
         )
 
     @app.post("/api/echo", response_model=EchoResponse, tags=["system"])

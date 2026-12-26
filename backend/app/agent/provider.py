@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import logging
 import re
 import threading
@@ -466,3 +467,226 @@ class GeminiActionDecider:
             latency_ms=latency_ms,
             total_tokens=total_tokens,
         )
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """Ensure API keys never appear in exceptions or logs."""
+    cleaned = text
+    s = (secret or "").strip()
+    if s and s in cleaned:
+        cleaned = cleaned.replace(s, "***")
+    return cleaned
+
+
+def _normalize_strict_object_schema(node: dict[str, Any]) -> None:
+    """Recursively enforce Groq strict JSON Schema rules on a copied schema."""
+    node.pop("default", None)
+    if node.get("type") == "object" and "properties" in node:
+        props = node["properties"]
+        node["required"] = list(props.keys())
+        node["additionalProperties"] = False
+        for prop_schema in props.values():
+            if isinstance(prop_schema, dict):
+                _normalize_strict_object_schema(prop_schema)
+    for key in ("anyOf", "oneOf", "allOf"):
+        variants = node.get(key)
+        if isinstance(variants, list):
+            for variant in variants:
+                if isinstance(variant, dict):
+                    _normalize_strict_object_schema(variant)
+
+
+def build_groq_strict_schema() -> dict[str, Any]:
+    """Derive a Groq strict JSON Schema payload from ModelStepOutput without mutating it."""
+    schema = copy.deepcopy(ModelStepOutput.model_json_schema())
+    _normalize_strict_object_schema(schema)
+    return {
+        "name": "ModelStepOutput",
+        "strict": True,
+        "schema": schema,
+    }
+
+
+def _is_multimodal_unsupported_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "image_url",
+            "multimodal",
+            "vision",
+            "does not support image",
+            "images are not supported",
+            "content must be a string",
+        )
+    )
+
+
+def _is_request_too_large_error(exc: Exception) -> bool:
+    """Detect non-retriable single-request TPM/payload-size rejections (413/429)."""
+    msg = str(exc).lower()
+    return "request too large" in msg and ("tpm" in msg or "tokens per minute" in msg or "limit" in msg)
+
+
+class GroqQwenActionDecider:
+    """Experimental Groq-backed ActionDecider using strict JSON Schema structured outputs."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client: Any | None = None,
+        semaphore: asyncio.Semaphore | None = None,
+        max_retries: int = 2,
+        base_backoff_seconds: float = 0.6,
+    ) -> None:
+        self.settings = settings
+        self._client = client
+        self._client_lock = threading.Lock()
+        self._semaphore = semaphore
+        self._max_retries = max(1, max_retries)
+        self._base_backoff_seconds = max(0.0, base_backoff_seconds)
+        self._schema_spec = build_groq_strict_schema()
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is None:
+                from groq import Groq
+
+                self._client = Groq(
+                    api_key=self.settings.groq_api_key,
+                    timeout=self.settings.groq_timeout_seconds,
+                )
+            return self._client
+
+    def _call_model_sync(self, messages: list[dict[str, Any]]) -> Any:
+        client = self._get_client()
+        return client.chat.completions.create(
+            model=self.settings.groq_model,
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "json_schema": self._schema_spec,
+            },
+            temperature=0.1,
+            max_completion_tokens=self.settings.groq_max_completion_tokens,
+            timeout=self.settings.groq_timeout_seconds,
+        )
+
+    async def decide(
+        self,
+        *,
+        state: TaskState,
+        observation: PageObservation,
+        feedback: str | None = None,
+    ) -> AgentDecision:
+        if self._client is None and not self.settings.groq_configured:
+            raise RuntimeError("GROQ_API_KEY is not configured in backend/.env.")
+
+        prompt_text = _build_prompt_context(state, observation, feedback)
+        has_screenshot = bool(observation.screenshot_b64)
+        if has_screenshot:
+            user_content: str | list[dict[str, Any]] = [
+                {"type": "text", "text": prompt_text},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{observation.screenshot_b64}"},
+                },
+            ]
+        else:
+            user_content = prompt_text
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": AGENT_SYSTEM_INSTRUCTION},
+            {"role": "user", "content": user_content},
+        ]
+
+        sem = self._semaphore or _get_shared_llm_semaphore(self.settings.max_concurrent_llm_calls)
+
+        try:
+            async with asyncio.timeout(self.settings.groq_timeout_seconds):
+                async with sem:
+                    start = time.perf_counter()
+                    response = None
+                    last_exc: Exception | None = None
+                    for attempt in range(self._max_retries):
+                        try:
+                            response = await asyncio.to_thread(self._call_model_sync, messages)
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if has_screenshot and _is_multimodal_unsupported_error(exc):
+                                safe_err = _redact_secret(str(exc), self.settings.groq_api_key)
+                                raise RuntimeError(
+                                    f"Groq model '{self.settings.groq_model}' rejected multimodal screenshot "
+                                    f"input with strict JSON Schema: {safe_err}"
+                                ) from None
+                            if _is_request_too_large_error(exc):
+                                safe_err = _redact_secret(str(exc), self.settings.groq_api_key)
+                                raise RuntimeError(
+                                    f"Groq request exceeded org TPM/token limit ({self.settings.groq_model}); "
+                                    f"not retrying identical oversized request: {safe_err}"
+                                ) from None
+                            if not _is_transient_error(exc):
+                                safe_err = _redact_secret(str(exc), self.settings.groq_api_key)
+                                raise RuntimeError(
+                                    f"Groq request failed ({self.settings.groq_model}): {safe_err}"
+                                ) from None
+                            if attempt + 1 < self._max_retries:
+                                retry_after = _extract_retry_after(exc)
+                                delay = (
+                                    retry_after
+                                    if retry_after is not None
+                                    else self._base_backoff_seconds * (2**attempt)
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                            safe_err = _redact_secret(str(exc), self.settings.groq_api_key)
+                            raise RuntimeError(
+                                f"Groq request failed after {self._max_retries} attempts "
+                                f"({self.settings.groq_model}): {safe_err}"
+                            ) from None
+
+                    if response is None:
+                        raise last_exc or RuntimeError("Groq call failed without a response.")
+                    latency_ms = round((time.perf_counter() - start) * 1000, 1)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Groq ({self.settings.groq_model}) timed out after {self.settings.groq_timeout_seconds:.0f}s."
+            ) from exc
+
+        choices = getattr(response, "choices", None) or []
+        if not choices or getattr(choices[0], "message", None) is None:
+            raise RuntimeError("Groq response contained no choices/message.")
+        raw_content = getattr(choices[0].message, "content", None)
+        if not raw_content:
+            raise RuntimeError("Groq response message content was empty.")
+
+        step_out = ModelStepOutput.model_validate_json(raw_content)
+
+        usage = getattr(response, "usage", None)
+        total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
+
+        return AgentDecision(
+            thought=step_out.thought,
+            action=step_out.to_browser_action(fallback_observation_id=observation.observation_id),
+            request_screenshot_next=step_out.request_screenshot_next,
+            latency_ms=latency_ms,
+            total_tokens=total_tokens,
+        )
+
+
+def create_action_decider(settings: Settings) -> ActionDecider:
+    """Select the configured ActionDecider provider with NO automatic cross-provider fallback."""
+    provider = (settings.llm_provider or "gemini").strip().lower()
+    if provider == "gemini":
+        return GeminiActionDecider(settings)
+    if provider == "groq":
+        if not settings.groq_configured:
+            raise ValueError("LLM_PROVIDER='groq' requires GROQ_API_KEY in backend/.env.")
+        return GroqQwenActionDecider(settings)
+    raise ValueError(
+        f"Unsupported LLM_PROVIDER '{provider}'. Supported values: 'gemini', 'groq'."
+    )
